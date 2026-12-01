@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd agent for the matchad scheduler daemon: starts at login, restarts if it exits.
+     Fill in the @...@ placeholders (see Install in README.md), for example:
+       sed -e "s|@LABEL@|local.matchad|" -e "s|@MATCHAD@|$PWD/bin/matchad|" -e "s|@LOG@|$HOME/.local/state/matcha/matchad.out|" \
+           -e "s|@PATH@|/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin|" \
+           integrations/launchd/matchad.plist.in > ~/Library/LaunchAgents/local.matchad.plist
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.matchad.plist
+     Put the same label in the config file ("launchd_label"). Commands then never start a daemon themselves: they ask
+     launchd (launchctl kickstart) and wait up to 15 s for it, as launchd waits up to 10 s before it restarts a
+     daemon that exited. A daemon started from an agent's shell would run every job under that shell's restrictions.
+     Restart: launchctl kill SIGTERM gui/$(id -u)/local.matchad
+       KeepAlive starts it again, and the service stays loaded.
+     Apply a changed plist: bootout, wait until the old daemon has exited (pgrep -fl matchad no longer lists it), then
+     bootstrap. bootout returns at once while the old daemon is still exiting, and until it has exited bootstrap fails
+     with "Bootstrap failed: 5: Input/output error" (about 2 s for a program that took 2 s to exit; measured 2026-12-01
+     on macOS 27.2 build 26B123).
+       launchctl bootout gui/$(id -u)/local.matchad
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.matchad.plist
+     Remove: launchctl bootout gui/$(id -u)/local.matchad && rm ~/Library/LaunchAgents/local.matchad.plist
+     PATH is the daemon's own PATH. Jobs get the environment they were submitted from; only a job without its saved
+     environment (submitted by an older version) falls back to the daemon's. AbandonProcessGroup keeps jobs running
+     when the daemon restarts. ProcessType Interactive gives the daemon, and so every job, the priority of a program
+     started from a terminal. Without it launchd runs them at a lowered "daemon" priority, and on a busy machine a
+     single-thread loop took about twice as long. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>@LABEL@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>@MATCHAD@</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>@PATH@</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>@LOG@</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG@</string>
+</dict>
+</plist>

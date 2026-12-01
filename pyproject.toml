@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+# Not "matcha": on PyPI that is an unrelated molecular-docking package, and matcha-tts also installs a
+# top-level module named `matcha`; sharing that module name would let one install overwrite the other in a
+# shared environment. Hence the distribution matcha-sched and the import package matcha_sched.
+name = "matcha-sched"
+version = "2.0.0"
+description = "Mac Agent Task Coordinator and Hardware Allocator: a job queue for one Mac shared by many coding agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = []
+classifiers = ["Operating System :: MacOS", "Programming Language :: Python :: 3"]
+
+[project.scripts]
+matcha = "matcha_sched.cli:main"
+matchad = "matcha_sched.daemon:main"
+mrun = "matcha_sched.cli:mrun"
+mbatch = "matcha_sched.cli:mbatch"
+malloc = "matcha_sched.cli:malloc"
+mqueue = "matcha_sched.cli:mqueue"
+mcancel = "matcha_sched.cli:mcancel"
+macct = "matcha_sched.cli:macct"
+minfo = "matcha_sched.cli:minfo"
+mcontrol = "matcha_sched.cli:mcontrol"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

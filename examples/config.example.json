@@ -1,0 +1,19 @@
+{
+  "db": "~/.local/state/matcha/matcha.db",
+  "socket": "~/.local/state/matcha/matcha.sock",
+  "gpu_lock": "~/.local/state/matcha/gpu-lock",
+  "log_dir": "~/.local/state/matcha/logs",
+  "night_window": {"start": "01:00", "end": "07:00"},
+  "launchd_label": "local.matchad",
+  "model_server_port": 8080,
+  "agents": {
+    "release_main": {"level": 1, "match": ["release"]},
+    "review_main": {"level": 2, "match": ["review", "pr-"]},
+    "docs_main": {"level": 4, "match": ["docs"]},
+    "experiments": {"level": 5, "match": ["exp-", "sweep"]}
+  },
+  "antigravity_guard": {
+    "model_servers": ["\\bmy-server\\.sh\\b"],
+    "gpu_python": ["\\bfinetune\\.py\\b"]
+  }
+}
