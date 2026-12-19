@@ -18,6 +18,8 @@ from typing import Any, Callable
 
 from . import config
 
+CANCEL_WAIT = 35.0
+
 
 class DaemonError(RuntimeError):
     """Raised when matchad returns an RPC error or cannot be reached."""
@@ -137,6 +139,8 @@ def ensure_daemon(timeout: float = 15.0) -> None:
 def rpc(method: str, params: dict[str, Any] | None = None, timeout: float = 15.0, autostart: bool = True) -> dict[str, Any]:
     if autostart:
         ensure_daemon()
+    if method == "cancel" and params and params.get("wait"):
+        timeout = max(timeout, float(params.get("wait_timeout") or CANCEL_WAIT) + 5)
     s = _connect(timeout)
     try:
         send_msg(s, {"method": method, "params": params or {}})

@@ -1,6 +1,8 @@
 """The command line: Slurm spellings, the one-line answers for spellings matcha does not take, `mcontrol show job`."""
 from __future__ import annotations
 
+import argparse
+import io
 import os
 import sys
 from pathlib import Path
@@ -131,3 +133,41 @@ def test_mcontrol_show_job_is_key_value() -> None:
     assert pairs["Account"] == "someone" and pairs["ExitCode"] == "0" and pairs["TimeLimit"] == "20:00"
     assert pairs["WorkDir"] == "/work" and pairs["StdOut"] == "/logs/job-7.log"
     assert "   Command=python eval.py --n 'a b'" in out.splitlines()
+
+
+class _Term(io.StringIO):
+    def __init__(self, tty: bool) -> None:
+        super().__init__()
+        self.tty = tty
+
+    def isatty(self) -> bool:
+        return self.tty
+
+
+def test_only_the_owners_own_terminal_is_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "settings", lambda: {})
+    monkeypatch.delenv("GPU_HOLDER", raising=False)
+    for k in [k for k in os.environ if k.startswith(cli.AGENT_ENV)]:
+        monkeypatch.delenv(k)
+    monkeypatch.setattr(sys, "stdin", _Term(True))
+    monkeypatch.setattr(sys, "stderr", _Term(True))
+    monkeypatch.setattr(cli, "_ancestors", lambda: ["-zsh", "login", "terminal"])
+    assert cli.not_owner_terminal() is None
+    assert cli._agent_of(argparse.Namespace(account=None)) == config.USER
+
+    monkeypatch.setattr(cli, "_ancestors", lambda: ["zsh", "claude", "-zsh", "terminal"])
+    assert cli.not_owner_terminal() == "runs under claude"
+    monkeypatch.setattr(cli, "_ancestors", lambda: ["-zsh", "terminal"])
+    monkeypatch.setenv("CODEX_SANDBOX", "seatbelt")
+    assert "CODEX_SANDBOX" in (cli.not_owner_terminal() or "")
+    monkeypatch.delenv("CODEX_SANDBOX")
+    monkeypatch.setattr(sys, "stdin", _Term(False))
+    assert cli.not_owner_terminal() == "has no terminal"
+
+    for account in (None, "user", "USER"):
+        with pytest.raises(SystemExit):
+            cli._agent_of(argparse.Namespace(account=account))
+    assert "-A AGENT" in sys.stderr.getvalue()
+    assert cli._agent_of(argparse.Namespace(account="worker_main")) == "worker_main"
+    monkeypatch.setenv("GPU_HOLDER", "worker_main")
+    assert cli._agent_of(argparse.Namespace(account=None)) == "worker_main"

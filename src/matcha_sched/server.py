@@ -36,8 +36,7 @@ class RpcServer:
         now = now_d.timestamp()
         agent = str(p.get("agent") or config.USER).strip()
         if mode == "test":
-            agent = config.USER
-            priority = 0
+            priority = config.TEST_LEVEL
         else:
             priority = db.default_level(agent, conn)
         lanes = str(p.get("lanes") or "gpu")
@@ -138,7 +137,7 @@ class RpcServer:
             # Wait briefly for COMPLETING jobs if requested
             if params.get("wait") and res:
                 wait_ids = {j["id"] for j in res}
-                deadline = time.monotonic() + float(params.get("wait_timeout") or 35.0)
+                deadline = time.monotonic() + float(params.get("wait_timeout") or protocol.CANCEL_WAIT)
                 while time.monotonic() < deadline:
                     self.tick()
                     with db.connect() as conn:
@@ -184,6 +183,7 @@ class RpcServer:
                     conn,
                     limit=int(params.get("limit") or 30),
                     since_ts=since_ts,
+                    before_id=params.get("before_id"),
                     agent=params.get("agent"),
                     state=params.get("state"),
                 )
@@ -220,7 +220,9 @@ class RpcServer:
 
         if method == "asked":
             with db.connect() as conn:
-                res = sched.asked(db.list_active_jobs(conn), config.now_ts(), params.get("id"), params.get("agent"))
+                active = db.list_active_jobs(conn)
+                ref = config.now_dt()
+                res = sched.asked(active, ref.timestamp(), params.get("id"), params.get("agent"), self._blocked(active, ref))
             return {"asked": list(res) if res else None}
 
         raise ValueError(f"unknown RPC method: {method!r}")

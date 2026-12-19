@@ -35,7 +35,7 @@ _PATHS: dict[str, tuple[str, Path]] = {  # setting -> (environment variable, def
     "log_dir": (env_name("LOG_DIR"), STATE_DIR / "logs"),
     "gpu_lock": ("GPU_LOCK", STATE_DIR / "gpu-lock"),  # the lock file other GPU tools on the machine also honour
 }
-_KEYS = set(_PATHS) | {"night_window", "agents", "launchd_label", "model_server_port", "antigravity_guard"}
+_KEYS = set(_PATHS) | {"night_window", "agents", "launchd_label", "model_server_port", "antigravity_guard", "owner_check"}
 _loaded: dict[str, dict[str, Any]] = {}
 
 
@@ -85,7 +85,9 @@ def builtin_agents() -> dict[str, tuple[int, list[str]]]:
 
 DEFAULT_LEVEL = 3
 INTERRUPTS = 2
-USER = "user"
+USER = "user"  # the owner, submitting from their own terminal; agents name themselves with -A
+USER_LEVEL = 0  # the owner's jobs start at once and pause conflicting ones
+TEST_LEVEL = 1  # `matcha test`
 DEFAULT_GRACE_S = 30
 AGENT_RE = r"[a-z0-9][a-z0-9_.-]{0,39}"
 

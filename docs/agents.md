@@ -18,11 +18,16 @@ mbatch -G -t 2h -A AGENT -J train -- python train.py   # in the background; prin
 
 - `-G` for anything that touches the GPU or the local model server; `-c` for tests, builds and Neural Engine
   (Core ML) work; `--exclusive` only for measurements. Reading files, git and single-file checks need nothing.
-- `-t` is a hard limit: at the limit the job gets `SIGTERM`, then `SIGKILL` 30 s later. Pick a realistic value;
-  shorter limits start sooner when the queue is busy.
+- `-t` is a hard limit: at the limit the job gets `SIGTERM`, then `SIGKILL` 30 s later. Base it on similar runs plus headroom.
+  Queue time is excluded. Long limits can prevent a job from fitting in a gap.
 - `mrun` returns the command's exit code. If it exits 1 saying the connection closed, the job may still be
   running: check `mqueue` before running it again.
-- Look before you wait: `mqueue` shows what runs and what waits; `minfo` shows who holds the GPU lock.
+- Submit ready work once, even on a busy machine. Never wait outside the queue by polling a lock,
+  `mqueue`, or `minfo`. Use them for status and diagnosis only. Stay attached to `mrun` for the
+  result, or keep the ID from `mbatch` while you work on something else.
+- Always pass `-A AGENT`: a command from an agent's shell without it is refused (no account means the owner).
+- A CPU job may wait with the reason `MachineBusy`: a higher level's job is running and the CPUs are full. It
+  starts by itself when either ends; do not work around it by running the command outside the queue.
 - Cancel only your own jobs: `mcancel JOBID`. Never delete the GPU lock file.
 - Long jobs: submit with `--requeue` if the job can resume, so a higher-priority agent can stop and requeue it
   instead of waiting. Otherwise poll `matcha asked` (it reads the job id from `$MATCHA_JOB_ID`) and stop at a good

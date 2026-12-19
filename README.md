@@ -1,119 +1,137 @@
-# matcha: Mac Agent Task Coordinator and Hardware Allocator
+# matcha
 
-A job queue for one Mac shared by many coding agents.
+A local job queue for coding agents sharing one Mac. Run tests in parallel, give one
+job at a time the GPU, and keep the queue quiet for a benchmark.
 
-macOS shares CPU time between processes well on its own. What it cannot do is protect a timing run
-from everything else on the machine, keep two GPU jobs from running at once, or decide which of several
-waiting agents goes first. matcha does those three things and nothing more:
+**Submit work as soon as it’s ready.** Each agent submits once. matcha picks the next
+eligible jobs by priority, then submission order. An agent can wait for output or
+take a job ID and move on. There’s no need to poll a lock or check the queue first.
 
-- **GPU jobs** run one at a time and hold a lock file that other tools can honour.
-- **CPU jobs** (tests, builds) all run at once. They only wait for an exclusive run.
-- **Exclusive jobs** get the whole machine: they start when nothing else runs, and nothing starts while they run.
+## Try it
 
-A daemon (`matchad`) keeps the queue in SQLite, starts each job in its own process group, enforces hard time
-limits, and orders waiting jobs by the priority level of the agent that submitted them.
-
-It needs macOS and Python 3.9 or newer (`/usr/bin/python3` is enough). It has no dependencies.
-
-## Install
-
-From a checkout, link the commands into a directory on your `PATH`:
+You need macOS and Python 3.9 or newer. The checkout uses `/usr/bin/python3` and
+the Python standard library. The first command that needs the scheduler starts it.
 
 ```sh
-git clone <this repository> ~/src/matcha
-for f in ~/src/matcha/bin/*; do ln -sf "$f" ~/.local/bin/; done
+git clone https://github.com/xthomaswang/matcha.git
+cd matcha
+export PATH="$PWD/bin:$PATH"
+
+mrun -A demo -c -t 30s -J hello -- /usr/bin/printf 'Hello from matcha\n'
+macct -A demo --limit 1
 ```
 
-Or install it as a tool: `uv tool install ~/src/matcha` (gives the same commands).
+This adds the commands to your current shell. For a persistent install, run
+`uv tool install .` from the checkout. If you already have a command named
+`matcha` or `minfo`, check which one your shell finds with `type -a matcha minfo`.
 
-Name clashes: Homebrew has an unrelated formula `matcha` (an RSS digest tool) that installs a command of the same
-name, and Homebrew's `mtools` ships a `minfo`; whichever comes first on `PATH` wins. `malloc` shares its name
-with the C library function; there is no shell command of that name, but searching for it finds the wrong thing.
+## Choose a resource
 
-The daemon starts on first use. To keep it running across logins, install the launchd agent from
-`integrations/launchd/matchad.plist.in` (instructions inside the file; keep its `ProcessType`, or jobs run at a
-lowered priority) and put its label in the config file. From then on only launchd starts the daemon: a command
-that finds it down asks launchd and waits up to 15 s. The same file says how to restart it or apply a changed plist.
+| Flag | Use it for | What can run alongside it |
+| --- | --- | --- |
+| `-c` | Tests, builds, CPU or Neural Engine work | Other CPU jobs and one GPU job |
+| `-G` | GPU work or requests to a local model server | CPU jobs |
+| `--exclusive` | Measurements that need a quiet machine | No other matcha job |
 
-Configuration is optional: copy `examples/config.example.json` to `~/.config/matcha/config.json` and edit it.
-Without it, state lives in `~/.local/state/matcha/` and every agent has the default priority level.
-
-## Quick start
+An exclusive job holds both resources for the whole run, even when CPU usage
+is low. Use `-G` for ordinary inference so tests can still run. With `-c N`, the
+command gets `MATCHA_CPUS_PER_TASK=N` to size its worker pool. It can still use
+more cores.
 
 ```sh
-mrun -c -t 20m -J tests -- pytest -n 8            # CPU job in the foreground; returns pytest's exit code
-mrun -G -t 2h -A trainer_main -- python train.py  # GPU job; waits for the GPU if another GPU job runs
-mbatch --exclusive -t 30m -J bench bench.sh       # timing run in the background; prints its job id
-mqueue                                            # what runs and what waits
-matcha logs 42 -f                                 # follow job 42's output
-mcancel 42                                        # stop it (SIGTERM, then SIGKILL after 30 s)
+mrun -A builder -c 4 -t 3m -J tests -- make -j4 test
+mbatch -A trainer -G -t 20m -J train -- python train.py
+mrun -A profiler --exclusive -t 2m -J timing -- ./benchmark.sh
 ```
 
-## What to book
+- **Foreground** — `mrun` streams output and returns the command’s exit code.
+- **Background** — `mbatch` prints a job ID. Follow it with `matcha logs ID -f`.
+- **Priority** — Give each agent a name with `-A`. Agent priorities run from
+  P1 (highest) to P5, with P3 as the default. P0 is reserved for the owner’s terminal.
+- **Time limit** — Set `-t` from recent runtimes plus a little headroom. Queue
+  time doesn’t count toward the limit. Jobs release resources when they finish. A short job can run
+  ahead of a reservation if its limit fits the gap.
 
-| Work | Flag | Waits for |
-|---|---|---|
-| Anything that touches the GPU or a local model server: training, eval, inference | `-G` | the running GPU job, an exclusive job |
-| Tests, builds, CPU batch work | `-c` (or `-c N`: N is passed to the job as `MATCHA_CPUS_PER_TASK`) | an exclusive job only |
-| Core ML or Neural Engine work: exporting, compiling or running a model on the Neural Engine | `-c` | an exclusive job only |
-| Timing or benchmark runs that need a quiet machine | `--exclusive` | everything |
-| Reading files, git, single-file checks | nothing: run it directly | |
+See [rules to paste into an agent’s instructions](docs/agents.md) and
+[how scheduling works](docs/scheduling.md), including preemption and the
+`MachineBusy` wait when higher-priority work is keeping the CPUs busy.
 
-Exactly one of `-G`, `-c`, `--exclusive` is required. Nothing stops an unbooked process from using the GPU, so the
-caller has to say what a job is. `-t/--time` is required too and is a hard limit.
+## See what’s running
 
-Neural Engine work runs beside a GPU job, so it books `-c`; a timing run on the Neural Engine books `--exclusive`.
-A model server that uses the Neural Engine for part of its work is still `-G`.
+Start `matcha web` and open [the local dashboard](http://127.0.0.1:8765/).
+Check queue order, inspect past runs, cancel a job, or change an agent’s priority
+for future submissions. Press Ctrl-C to stop the dashboard. The scheduler keeps running.
+
+For the optional **menu bar app**, leave the web server running and use a second
+terminal in the checkout with Xcode installed.
+
+```sh
+./macos/build.sh
+./macos/build/MatchaMenu
+```
+
+<img src="docs/menu.png" width="432" alt="The menu bar shows a GPU job running, an available CPU and an exclusive benchmark waiting for the GPU.">
+
+*Simulated jobs. The purple benchmark spans both rows because it needs both resources.*
+
+The read-only menu shows running jobs on the left and queue positions on the
+right. Hover over the day’s timeline or a colored segment of the CPU bar to
+identify a job. The lighter segment shows other CPU activity. Gray is idle.
+
+<details>
+<summary>Hardware readings and connection options</summary>
+
+Both views share samples taken every five seconds. Per-job CPU estimates sum
+`ps` readings for the job’s process group. One core means one fully busy core.
+Detached processes and separate servers are outside that group. Short jobs can
+finish between samples. Segment widths scale down if estimates exceed host usage.
+
+Available GPU, Neural Engine, memory and power readings depend on the Mac and
+macOS version. The Neural Engine graph uses memory traffic when watts are unavailable.
+The last ten minutes stay in memory. With `matcha web --usage-log DIR`, daily
+JSONL files of counters stay on disk until you delete them.
+
+For another port, use `matcha web --port 8766` and
+`MATCHA_WEB_PORT=8766 ./macos/build/MatchaMenu`. Pass `--print` to the app
+to check its connection without adding a menu bar item.
+
+</details>
 
 ## Commands
 
-| Command | Does |
-|---|---|
-| `mrun` | run a command in the foreground through the queue; streams output, returns its exit code |
-| `mbatch` | submit a background job (script, `-- command`, or `--wrap "cmd"`); prints the job id |
-| `malloc` | wait for and hold a booking without a command; release with `mcancel` |
-| `mqueue` | running, pending, suspended and cron jobs |
-| `mcancel` | cancel jobs by id, `-n` name glob, `-A` account, `-p` partition, or `--all` |
-| `macct` | finished jobs (`-j`, `-s`, `-A`, `--since`, `--limit`) |
-| `minfo` | daemon, `.gpu-lock`, power, night window |
-| `mcontrol show job ID` | one job as `Key=Value` |
-| `matcha test` | your own interactive test at priority 0: starts now, pauses conflicting jobs |
-| `matcha logs ID [-f]` | print or follow a job's log |
-| `matcha levels [set AGENT N]` | list or set agents' priority levels |
-| `matcha asked [ID]` | for cooperative jobs: has anyone asked this job to yield? |
-| `matcha` | an overview of all commands |
+| What you need | Command |
+| --- | --- |
+| See running and queued jobs | `mqueue` |
+| Check a job after a disconnect | `mcontrol show job ID` |
+| See finished jobs | `macct --since 24h` |
+| Follow output | `matcha logs ID -f` |
+| Cancel your job | `mcancel ID` |
+| Inspect the daemon and GPU lock | `minfo` |
+| View or change agent priorities | `matcha levels` or `matcha levels set AGENT N` |
+| List all commands | `matcha` |
 
-Every command has `--help`. `mqueue` and `macct` show states as short codes: `PD` pending, `R` running, `S` suspended,
-`CG` completing, `CD` completed, `F` failed, `CA` cancelled, `TO` timed out, `PR` preempted; cron jobs show `CRON`.
+Run any command with `--help` for its flags. If a connection drops, check the
+original job before resubmitting. It may still be running.
 
-Job flags (`mrun`, `mbatch`, `malloc`): `-c [N]`, `-G`, `--gres=gpu[:1]`, `--exclusive`, `-t/--time`,
-`-J/--job-name`, `-A/--account`, `-p/--partition`, `-d/--dependency afterok:ID`, `-b/--begin`, `-D/--chdir`,
-`--comment`, `--requeue`, `--soft-time`, `--grace SEC`; on `mbatch` also `-o/--output`, `--wrap`, `--cron`.
-A relative `-D` is taken from the directory the command runs in (it must exist), and a relative `-o` from the job's
-working directory (`-D` if given).
+## Local setup and privacy
 
-The `m` commands are one program: a symlink with one of those names runs as that command.
+matcha coordinates cooperating processes under **one trusted macOS account**.
+Programs started outside the queue can still use the hardware. Keep the
+dashboard on localhost. Anyone with access to it can control queued jobs.
 
-A flag matcha does not take fails with exit code 2 and one line saying what to use instead.
+The scheduler (`matchad`) keeps its SQLite database and logs under
+`~/.local/state/matcha/`. Jobs inherit the submitting shell’s environment.
+matcha stores that environment in an owner-only file (mode `0600`) until the job
+ends. Recurring schedules retain a copy until cancelled. Keep secrets out of
+command arguments, job names and output, which can appear in history or logs.
 
-A job runs in the environment of the shell that submitted it (`PATH`, an activated virtualenv, direnv variables,
-tokens), so `mrun X` behaves like running `X` directly. That environment may hold secrets, so it is never written
-to the database: it is kept in a private file (mode 0600) beside the job's log while the job waits or runs, and
-deleted when the job ends. matcha adds `MATCHA_JOB_ID`, `MATCHA_JOB_NAME`, `MATCHA_JOB_ACCOUNT`,
-`MATCHA_JOB_PARTITION`, `MATCHA_SUBMIT_DIR`, `MATCHA_TIME_LIMIT` (in seconds) and, with `-c N`,
-`MATCHA_CPUS_PER_TASK`.
-
-## More
-
-- [docs/scheduling.md](docs/scheduling.md): job kinds, the conflict rule, priorities and preemption, partitions,
-  backfill, and what happens on timeout, cancel and daemon restart.
-- [docs/design.md](docs/design.md): why CPU work is not serialised, what a job inherits (environment, priority), and
-  what was deliberately left out.
-- [docs/agents.md](docs/agents.md): the short rules to paste into an agent's instruction file.
-- `integrations/antigravity/`: a hook that sends heavy commands of the Antigravity agent through matcha.
-
-Run the tests with `uv run --with pytest pytest`. They start their own daemon in a temporary directory.
+- Set paths and priorities in `~/.config/matcha/config.json` using the
+  [example settings](examples/config.example.json). Omit `launchd_label` for automatic startup on demand.
+- To start at login, follow the [launchd template](integrations/launchd/matchad.plist.in)
+  and set the matching label. Keep its `ProcessType` so jobs run at normal priority.
+- Read the [design notes](docs/design.md) or run the tests with
+  `uv run --with pytest pytest`. Tests use a separate queue in a temporary directory.
 
 ## License
 
-MIT: see [LICENSE](LICENSE).
+[MIT](LICENSE)

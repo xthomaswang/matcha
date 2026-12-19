@@ -179,6 +179,8 @@ def agent_for(holder: str | None, agents: dict[str, dict[str, Any]] | None = Non
 
 
 def default_level(holder: str | None, conn: sqlite3.Connection | None = None) -> int:
+    if (holder or "").strip().lower() == config.USER:
+        return config.USER_LEVEL
     agents = agents_table(conn)
     agent = agent_for(holder, agents)
     return int(agents[agent]["level"]) if agent else config.DEFAULT_LEVEL
@@ -254,9 +256,13 @@ def list_history_jobs(
     since_ts: float | None = None,
     agent: str | None = None,
     state: str | None = None,
+    before_id: int | None = None,
 ) -> list[dict[str, Any]]:
     clauses = [f"state IN ({', '.join('?' for _ in TERMINAL_STATES)})"]
     params: list[Any] = list(TERMINAL_STATES)
+    if before_id is not None:
+        clauses.append("id < ?")
+        params.append(before_id)
     if since_ts is not None:
         clauses.append("ended_at >= ?")
         params.append(since_ts)

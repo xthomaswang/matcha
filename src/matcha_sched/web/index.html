@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>matcha · Local queue</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme:dark; --ink:#edf0ec; --muted:#a0aaa6; --edge:#303636; --green:#abdf8e; --card:#191d1e; }
+* { box-sizing:border-box }
+body { margin:0 auto; padding:32px 26px 56px; max-width:1140px; background:#101314; color:var(--ink);
+       font:14px/1.45 -apple-system,BlinkMacSystemFont,sans-serif; font-variant-numeric:tabular-nums }
+header, h1, .row, h2, summary { display:flex; align-items:center; gap:10px }
+header,.row { justify-content:space-between; flex-wrap:wrap }
+h1 { margin:0; font-size:26px; letter-spacing:-1px }
+header small { font-size:14px; font-weight:400; letter-spacing:0; padding-left:12px; border-left:1px solid var(--edge) }
+small, #status, .meta, .empty, th, p { color:var(--muted); font-size:12px }
+#status::before { content:""; display:inline-block; margin:0 7px 1px; width:7px; height:7px; border-radius:50%; background:var(--green) }
+#status.off::before { background:#ff9888 }
+#meters { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:24px 0 10px }
+article, section, details { border:1px solid var(--edge); border-radius:13px; background:var(--card); overflow:hidden }
+article { padding:15px 16px 13px }
+article b, th { font-size:11px; text-transform:uppercase; letter-spacing:1px; font-weight:600 }
+article b { color:var(--accent) }
+strong { font-size:24px; letter-spacing:-.6px; font-weight:550 }
+article svg { width:100%; height:40px; margin:10px 0 4px; display:block }
+article small { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.meta { padding:0 2px 5px; gap:6px 18px }
+section, details { margin-top:14px }
+h2, summary { padding:14px 18px; font-size:15px; font-weight:600; margin:0 }
+summary { cursor:pointer; list-style:none }
+summary::-webkit-details-marker { display:none }
+summary::after { content:"＋"; margin-left:auto; color:var(--muted) }
+details[open] summary::after { content:"−" }
+.count { background:#2b3231; color:#d5ddd8; border-radius:6px; font-size:12px; padding:1px 7px }
+.scroll { overflow-x:auto }
+table { width:100%; border-collapse:collapse; text-align:left; font-size:13px }
+th,td { padding:10px 18px; border-top:1px solid var(--edge); vertical-align:middle }
+th { background:#15191a; font-size:10px }
+td { max-width:250px; overflow-wrap:anywhere }
+td:first-child { color:var(--muted); font:12px ui-monospace,monospace }
+td:last-child, th:last-child { text-align:right }
+.time { white-space:nowrap }
+.empty { padding:14px 18px; border-top:1px solid var(--edge) }
+button,select { font:inherit; padding:4px 9px; border-radius:6px; background:#202626; border:1px solid #424a49; color:var(--ink); cursor:pointer }
+button { color:#ffac9c; font-size:12px }
+button:hover { background:#452a26 }
+button:disabled,select:disabled { opacity:.5; cursor:default }
+#rules { display:grid; grid-template-columns:repeat(auto-fit,minmax(245px,1fr)); gap:12px 24px; padding:0 18px 18px }
+label { min-width:0; overflow-wrap:anywhere }
+label span { flex:1; min-width:0 }
+p { margin:0 18px 15px }
+#notice:not(:empty) { padding:12px 0 0; color:var(--green) }
+#notice.error, .failed, .off { color:#ffa28e }
+.running, .completed { color:var(--green) }
+@media(max-width:760px) {
+  body { padding:16px 12px }
+  #meters { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:16px }
+  article { padding:10px }
+  strong { font-size:19px }
+  td,th { padding:9px; min-width:76px }
+  td:nth-child(2), td:nth-child(4) { min-width:138px }
+}
+[hidden] {display:none!important}
+nav{display:flex;gap:3px;padding:3px;background:var(--card);border:1px solid var(--edge);border-radius:9px}
+nav a{padding:4px 14px;color:var(--muted);border-radius:6px;text-decoration:none;font-size:13px}
+nav a:hover,nav a.selected{color:var(--green);background:#2a362c}
+.share{height:4px;margin-top:4px;border-radius:4px;background:var(--edge);width:86px}
+.share div{height:100%;background:var(--green);border-radius:4px}
+.lane{display:flex;align-items:center;margin:6px 36px 6px 18px;font-size:11px}
+.lane b{width:48px;color:var(--muted)}
+.rail{position:relative;flex:1;background:#111516;border-radius:4px;overflow:hidden}
+.rail i{position:absolute;height:10px;min-width:2px;border-radius:2px;background:#82b9ff}
+.rail .cpu{background:var(--green)}
+.rail .exclusive{background:#c6a6ff}
+.rail i:hover{background:white}
+.rail span{position:absolute;height:100%;width:1px;background:#ffc285;pointer-events:none}
+.axis{position:relative;height:18px;margin:0 36px 0 66px}
+.axis span{position:absolute;transform:translateX(-50%);color:var(--muted);font-size:11px}
+#timeline p{margin-top:12px}
+#pager{display:flex;gap:12px;align-items:center;padding-right:16px}
+#pager button{color:var(--ink)}
+#records{max-height:65vh;overflow:auto}
+#records th{position:sticky;top:0}
+#running td,#running th{padding:10px 12px}
+</style>
+<header>
+  <h1><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+    <path fill="#abdf8e" d="M5 19C5 9 15 4 28 4c0 11-4 22-16 22L9 25l13-15L6 23Z"/>
+    <path stroke="#abdf8e" stroke-width="2.5" stroke-linecap="round" d="M4 28l5-6"/></svg>matcha <small>Local queue</small></h1>
+  <nav><a href="#live">Live</a><a href="#today">Today</a><a href="#all">All</a></nav>
+  <span id="status" role="status">Connecting…</span>
+</header>
+<div id="meters"></div>
+<div class="row meta"><span id="lock"></span><span id="memory"></span><span id="top"></span></div>
+<div id="notice" role="status"></div>
+<section id="timeline" hidden></section>
+<section><h2>Running <span class="count" id="nr"></span></h2><div class="scroll" id="running"></div></section>
+<section><h2>Schedule <span class="count" id="nw"></span></h2>
+<p>Priority first, then submission time. Independent jobs can run together. Limits cap runtime. Finishing early frees the resource.</p>
+<div class="scroll" id="waiting"></div></section>
+<details><summary>Agent priorities</summary>
+<p>Applies to new jobs matching each prefix. P1 goes first, P5 last. Your terminal keeps P0.</p>
+<div id="rules"></div></details>
+<section id="archive" hidden>
+<div class="row"><h2 id="title"></h2><div id="pager"><button id="newer">Newer</button><small id="page"></small><button id="older">Older</button></div></div>
+<div id="records"></div></section>
+<details id="recentBox"><summary>Recent jobs</summary><div class="scroll" id="recent"></div></details>
+<script>
+const $ = id => document.getElementById(id);
+const esc = value => String(value ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;'}[c]));
+const value = (v, unit) => v == null ? '—' : Number(v.toFixed(1)) + unit;
+
+function meters(u) {
+  const watts = u?.power_w, aneWatts = watts?.ane != null;
+  const cards = [
+    ['GPU', '#82b9ff', value(u?.gpu,'%'), u?.gpu_gb == null ? '' : value(u.gpu_gb,' GB') + ' in use'],
+    ['CPU', '#abdf8e', value(u?.cpu,'%'), u?.cpu == null ? '' : value(u.cpu*u.cores/100, ' of '+u.cores+' cores')],
+    ['ANE', '#c6a6ff', aneWatts ? value(watts.ane,' W') : value(u?.ane_gbs,' GB/s'), aneWatts ? 'Neural Engine' : 'Memory traffic'],
+    ['Power', '#ffc285', value(u?.total_w,' W'), watts?.system == null ? 'Component sum' : 'Whole Mac']
+  ];
+  $('meters').innerHTML = cards.map(([name,color,reading,detail],i) => {
+    const points = (u?.hist || []).map(row => row[i]);
+    const peak = i<2 ? 100 : Math.max(1,...points)*1.1;
+    let d='', pen=false;
+    points.forEach((v,x) => {
+      if (v!=null) d += (pen?'L':'M') + x + ' ' + (38-36*Math.min(1,v/peak));
+      pen = v!=null;
+    });
+    const mean = [u?.gpu_1m,u?.cpu_1m][i];
+    const hint = mean == null ? detail : '1 min '+value(mean,'%')+' · '+detail;
+    return `<article style="--accent:${color}"><div class="row"><b>${name}</b><strong>${reading}</strong></div>
+      <svg viewBox="0 0 ${Math.max(1,points.length-1)} 40" preserveAspectRatio="none" aria-label="${name} trend, up to 10 minutes">
+      <path d="${d}" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" fill="none"/></svg>
+      <small>${u ? hint : 'Waiting for sample'}</small></article>`;
+  }).join('');
+  $('memory').textContent = u?.memory_free_pct == null ? '' : 'Memory free · '+u.memory_free_pct+'%';
+  $('top').textContent = u?.top.length ? 'Top CPU · '+u.top.slice(0,3).map(p=>p.name+' '+p.cores).join('   ·   ') : '';
+}
+
+const stamp = ts => ts == null ? '—' : new Date(ts*1000).toLocaleString([],{
+  month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'
+});
+function cpuCell(j,u) {
+  const v = u?.job_cores?.[j.id];
+  if (v==null) return '<td title="No process sample">—</td>';
+  const pct = Math.min(100,100*v/(u.cores || 1));
+  return `<td class="time" title="${pct.toFixed(1)}% of machine CPU capacity">${v.toFixed(2)} cores
+    <div class="share"><div style="width:${pct}%"></div></div></td>`;
+}
+function timeline(h, live) {
+  const day = h.end-h.start, now=Date.now()/1000;
+  const x = t => Math.min(100,Math.max(0,100*(t-h.start)/day));
+  const active = live.filter(j=>['RUNNING','COMPLETING'].includes(j.state));
+  const jobs = [...h.jobs,...active].filter(j=>j.started_at!=null).sort((a,b)=>a.started_at-b.started_at);
+  const lane = resource => {
+    const tracks = [];
+    let bars='';
+    for(const j of jobs) {
+      if (j.resource!==resource && j.resource!=='exclusive') continue;
+      const left=x(j.started_at), right=x(j.ended_at ?? now);
+      if (right<=0 || left>=100) continue;
+      let n=tracks.findIndex(end=>end<=left);
+      if(n<0) n=tracks.length;
+      tracks[n]=right;
+      const tip=`#${j.id} · ${j.name} · ${j.agent} · ${stamp(j.started_at)} – ${j.ended_at?stamp(j.ended_at):'now'}`;
+      bars+=`<i class="${j.resource}" title="${esc(tip)}" style="left:${left}%;width:${right-left}%;top:${3+n*12}px"></i>`;
+    }
+    return `<div class="lane"><b>${resource.toUpperCase()}</b><div class="rail" style="height:${6+12*Math.max(1,tracks.length)}px">
+      ${bars}<span style="left:${x(now)}%"></span></div></div>`;
+  };
+  const ticks = [0,6,12,18,24].map(hour=>{
+    const t=new Date(h.start*1000); t.setHours(hour);
+    return `<span style="left:${x(t.getTime()/1000)}%">${String(hour).padStart(2,'0')}:00</span>`;
+  }).join('');
+  $('timeline').innerHTML=`<h2>Today <small>Local time · hover for job details</small></h2>
+    <div class="axis">${ticks}</div>${lane('gpu')}${lane('cpu')}
+    <p>Recorded runs · purple uses both resources · vertical line marks now. Short jobs appear as ticks.</p>`;
+}
+function showHistory(h) {
+  const head=['Job','Agent','Resource','Started','Ended','Runtime','State'];
+  $('records').innerHTML=!h.jobs.length?'<div class="empty">No finished jobs</div>':
+    '<table><thead><tr>'+head.map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+
+    h.jobs.map(j=>`<tr><td>#${j.id} ${esc(j.name)}</td><td>${esc(j.agent)}</td><td>${esc(j.resource)}</td>
+      <td class="time">${stamp(j.started_at)}</td><td class="time">${stamp(j.ended_at)}</td><td>${j.elapsed}</td>
+      <td class="${j.state.toLowerCase()}">${j.state.toLowerCase()}</td></tr>`).join('')+'</tbody></table>';
+  $('older').disabled=!h.before;
+  $('newer').disabled=!stack.length;
+  $('page').textContent='Page '+(stack.length+1);
+}
+let stack=[], historyPage=null, loadedAt=0;
+function view() { return ['#live','#all'].includes(location.hash)?location.hash.slice(1):'today'; }
+function switchView() {
+  stack=[]; historyPage=null; loadedAt=0;
+  const mode=view();
+  document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('selected',a.hash==='#'+mode));
+  $('timeline').hidden=mode!=='today'; $('archive').hidden=mode==='live'; $('recentBox').hidden=mode!=='live';
+  $('pager').hidden=mode!=='all';
+  $('title').textContent=mode==='today'?'Finished today':'All finished jobs';
+  $('records').textContent='Loading…'; $('timeline').textContent='';
+  refresh();
+}
+function movePage(older) {
+  if (older && !historyPage?.before) return;
+  if (older) stack.push(historyPage.before); else stack.pop();
+  historyPage=null; $('records').textContent='Loading…';
+  $('newer').disabled=$('older').disabled=true;
+  refresh();
+}
+async function archive(jobs) {
+  const mode=view(), cursor=stack.at(-1);
+  if (mode==='live') return;
+  if (!historyPage || (!cursor && Date.now()-loadedAt>15000)) {
+    const url='/api/'+mode+(cursor?'/'+cursor:'');
+    try {
+      const r=await fetch(url);
+      if (!r.ok) throw Error();
+      const h=await r.json();
+      if (mode!==view() || cursor!==stack.at(-1)) return;
+      historyPage=h; loadedAt=Date.now(); showHistory(h);
+    } catch {
+      $('records').textContent='Could not refresh history. Retrying…';
+      $('newer').disabled=!stack.length; historyPage=null;
+      return;
+    }
+  }
+  if(mode==='today') timeline(historyPage,jobs);
+}
+$('older').onclick=()=>movePage(true);
+$('newer').onclick=()=>movePage(false);
+window.addEventListener('hashchange',switchView);
+
+function table(id, list, usage) {
+  const history = id==='recent', waiting = id==='waiting';
+  if (!list.length) {
+    $(id).innerHTML = '<div class="empty">'+(waiting?'No jobs waiting · Submit ready jobs even when the machine is busy.':history?'No finished jobs':'No jobs running')+'</div>';
+    return;
+  }
+  const cols = [waiting?'Order':'ID', 'Job', 'Resource', 'Agent', waiting?'Since submit':'State',
+    waiting?'Reason':'Runtime / limit', history?'Exit':'Action'];
+  if(id==='running') cols.splice(4,0,'CPU use');
+  $(id).innerHTML = '<table><thead><tr>'+cols.map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+
+    list.map(j=>`<tr><td>${waiting ? (j.rank ?? 'Hold') : '#'+j.id}</td><td>${waiting?'<small>#'+j.id+'</small> ':''}${esc(j.name)}</td><td>${esc(j.resource)}</td>
+      <td>${esc(j.agent)} <small>P${j.priority}</small></td>${id==='running'?cpuCell(j,usage):''}<td class="${esc(j.state.toLowerCase())}">${esc(waiting ? (j.age || j.state.toLowerCase()) : j.state.toLowerCase())}</td>
+      <td class="time">${waiting ? esc(j.reason || j.state.toLowerCase()) + ((j.next_run_at || j.begin_at) ? '<br><small>'+stamp(j.next_run_at || j.begin_at)+'</small>' : '') : esc(j.elapsed)+' / '+esc(j.limit)}</td>
+      <td>${history ? (j.exit_code ?? '—') : j.state==='COMPLETING'?'Stopping':`<button data-id="${j.id}">Cancel</button>`}</td></tr>`).join('')+'</tbody></table>';
+}
+
+let previous='', busy=false, updating=false;
+function render(data) {
+  const waiting = data.jobs.filter(j=>['PENDING','SCHEDULED','SUSPENDED'].includes(j.state))
+    .sort((a,b)=>(a.rank ?? Infinity)-(b.rank ?? Infinity));
+  const running = data.jobs.filter(j=>['RUNNING','COMPLETING'].includes(j.state));
+  $('nr').textContent = running.length; $('nw').textContent = waiting.length+' waiting';
+  $('lock').textContent = 'GPU lock · '+(data.holder || 'free');
+  meters(data.usage);
+  table('running', running, data.usage); table('waiting', waiting); table('recent', data.recent);
+  const key = JSON.stringify(data.priorities);
+  if (key!==previous && !$('rules').contains(document.activeElement)) {
+    $('rules').innerHTML = data.priorities.map(a=>`<label class="row"><span>${esc(a.name)}<br>
+      <small>${esc(a.match.map(m=>m+'*').join(', '))}</small></span><select data-name="${esc(a.name)}">
+      ${[1,2,3,4,5].map(n=>`<option value="${n}" ${a.level===n?'selected':''}>P${n}</option>`).join('')}</select></label>`).join('') || '<small>No recent agents</small>';
+    previous = key;
+  }
+}
+
+async function refresh() {
+  if (busy || updating || document.hidden) return;
+  busy=true;
+  try {
+    const r=await fetch('/api');
+    if (!r.ok) throw Error();
+    const data=await r.json();
+    if (updating) return;
+    render(data);
+    $('status').className='';
+    $('status').textContent='Connected · '+new Date().toLocaleTimeString();
+    document.querySelectorAll('[data-id],select').forEach(el=>el.disabled=false);
+    await archive(data.jobs);
+  } catch {
+    $('status').className='off';
+    $('status').textContent='Disconnected · data may be stale';
+    document.querySelectorAll('[data-id],select').forEach(el=>el.disabled=true);
+  } finally { busy=false; }
+}
+
+async function change(path,body,message) {
+  updating=true;
+  document.querySelectorAll('[data-id],select').forEach(item=>item.disabled=true);
+  try {
+    const r=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const result=await r.json();
+    if(!r.ok) throw Error(result.error);
+    $('notice').className=''; $('notice').textContent=message;
+  } catch(e) {
+    $('notice').className='error'; $('notice').textContent=e.message || 'Update failed';
+  } finally { updating=false; previous=''; refresh(); }
+}
+document.addEventListener('click',e=>{
+  const id=Number(e.target.dataset.id);
+  if(id && confirm('Cancel job #'+id+'?')) change('cancel',{id},'Cancellation requested for #'+id);
+});
+$('rules').onchange=e=>{
+  const agent=e.target.dataset.name, level=Number(e.target.value);
+  change('levels',{agent,level},agent+' saved at P'+level+' for new jobs');
+};
+document.addEventListener('visibilitychange',refresh);
+switchView(); setInterval(refresh,5000);
+</script>
+</html>

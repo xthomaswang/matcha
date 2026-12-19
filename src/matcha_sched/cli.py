@@ -87,8 +87,53 @@ def _c_res(res: str) -> str:
     return c(res, "magenta" if res.strip() == "gpu" else "blue" if res.strip() == "cpu" else "cyan")
 
 
+AGENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_", "CODEX_", "ANTIGRAVITY", "GEMINI_CLI")  # set in coding agents' shells
+AGENT_PROCS = {"claude", "codex", "agy", "gemini"}  # coding agents that run commands as their child processes
+
+
+def _ancestors() -> list[str]:
+    """Executable names of this process's ancestors, nearest first ([] if `ps` fails)."""
+    try:
+        out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    procs: dict[int, tuple[int, str]] = {}
+    for line in out.splitlines():
+        f = line.split(None, 2)
+        if len(f) == 3 and f[0].isdigit() and f[1].isdigit():
+            procs[int(f[0])] = (int(f[1]), os.path.basename(f[2].strip()).lower())
+    names, pid = [], os.getppid()
+    while pid > 1 and pid in procs and len(names) < 64:
+        pid, name = procs[pid]
+        names.append(name)
+    return names
+
+
+def not_owner_terminal() -> str | None:
+    """Why this command does not come from the owner's own terminal, or None if it does.
+
+    Coding agents run commands without a terminal, mark their shell's environment, or are an ancestor process.
+    """
+    if not config.settings().get("owner_check", True):
+        return None
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return "has no terminal"
+    marks = sorted(k for k in os.environ if k.startswith(AGENT_ENV))
+    if marks:
+        return f"runs in a coding agent's shell (${marks[0]} is set)"
+    agents = [n for n in _ancestors() if n in AGENT_PROCS]
+    return f"runs under {agents[0]}" if agents else None
+
+
 def _agent_of(args: argparse.Namespace) -> str:
-    return (getattr(args, "account", None) or os.environ.get("GPU_HOLDER") or config.USER).strip()
+    name = (getattr(args, "account", None) or os.environ.get("GPU_HOLDER") or "").strip()
+    if name and name.lower() != config.USER:
+        return name
+    why = not_owner_terminal()
+    if why:
+        raise _fail(Path(sys.argv[0]).name, f"name yourself with -A AGENT (for example -A builder): "
+                    f"`{config.USER}` (p{config.USER_LEVEL}) is the owner's own terminal, and this command {why}")
+    return config.USER
 
 
 def _resolve_lanes(args: argparse.Namespace) -> str:
@@ -146,6 +191,9 @@ def _print_queue(res: dict[str, Any], as_json: bool = False, show_header: bool =
         if j.get("soft_time") and j.get("time_limit_s"):
             lim += "~"
         reason = j.get("state_reason") or j.get("reason") or ""
+        if j["state"] == "PENDING":
+            age = config.fmt_duration(max(0, now - j["submitted_at"]))
+            reason = f"{reason} (submitted {age} ago)"
         if j["state"] == "SCHEDULED" and j.get("next_run_at"):
             ndt = config.ts_to_dt(j["next_run_at"])
             reason = f"cron:{j['cron_expr']} next:{ndt:%m-%d %H:%M}" if ndt else f"cron:{j['cron_expr']}"
@@ -286,7 +334,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"[{config.PROG}] job {j['id']} queued (p{j['priority']}, {_res_label(j['lanes'])}, {j.get('state_reason') or 'waiting'})", file=sys.stderr, flush=True)
             noted_queue = True
         elif st == "RUNNING" and noted_queue:
-            print(f"[{config.PROG}] job {j['id']} started", file=sys.stderr, flush=True)
+            wait = max(0, j["started_at"] - j["submitted_at"])
+            detail = "" if j["elapsed_s"] else f" after {config.fmt_duration(wait)} in queue"
+            print(f"[{config.PROG}] job {j['id']} started{detail}", file=sys.stderr, flush=True)
+            noted_queue = False
         elif st == "SUSPENDED":
             print(f"[{config.PROG}] job {j['id']} suspended ({j.get('state_reason')})", file=sys.stderr, flush=True)
 
@@ -355,7 +406,7 @@ def cmd_test(args: argparse.Namespace) -> int:
             "lanes": lanes,
             "exclusive": lanes == config.EXCLUSIVE,
             "time_limit_s": limit_s,
-            "preempt_mode": args.preempt,
+            "agent": _agent_of(args),
             "name": args.job_name or "user-test",
             "reason": args.comment or "user interactive test",
         },
@@ -367,13 +418,14 @@ def cmd_test(args: argparse.Namespace) -> int:
         time.sleep(0.1)
         job = protocol.rpc("get_job", {"id": jid})["job"]
     lim = config.fmt_duration(limit_s) if limit_s else "until `mcancel`"
-    print(f"{jid} test active ({_res_label(lanes)}, p0, preempt={args.preempt}, limit={lim}; end with `mcancel {jid}`)")
+    state = "active" if job["state"] == "RUNNING" else f"queued ({job.get('state_reason') or 'waiting'})"
+    print(f"{jid} test {state} ({_res_label(lanes)}, p{job['priority']}, limit={lim}; end with `mcancel {jid}`)")
     return 0
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
-    if not (args.ids or args.name or args.account or args.partition or args.all):
-        print("mcancel: specify JOBID(s), -n NAME, -A ACCOUNT, -p PARTITION, or --all", file=sys.stderr)
+    if sum(map(bool, (args.ids, args.name, args.account, args.partition, args.all))) != 1:
+        print("mcancel: choose exactly one of JOBID(s), -n NAME, -A ACCOUNT, -p PARTITION, or --all", file=sys.stderr)
         return 2
     res = protocol.rpc(
         "cancel",
@@ -391,7 +443,8 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         print("mcancel: no matching active jobs", file=sys.stderr)
         return 1
     for j in cancelled:
-        print(f"cancelled {j['id']} ({j['name']}, {j['state']})")
+        status = "stopping" if j["state"] == "COMPLETING" else "cancelled"
+        print(f"{status} {j['id']} ({j['name']}, {j['state']})")
     return 0
 
 
@@ -529,7 +582,8 @@ def cmd_levels(args: argparse.Namespace) -> int:
     for name, info in sorted(agents.items(), key=lambda kv: (kv[1]["level"], kv[0])):
         pats = ", ".join(m + "*" for m in info["match"])
         print(f"p{info['level']}  {name:<16} names: {pats}")
-    print(f"p{res.get('default', 3)}  every other name   (p0 is reserved for `{config.PROG} test`)")
+    print(f"p{res.get('default', 3)}  every other name")
+    print(f"p{config.USER_LEVEL}  {config.USER:<16} the owner's own terminal (agents always pass -A); `{config.PROG} test` runs at p{config.TEST_LEVEL}")
     return 0
 
 
@@ -598,7 +652,7 @@ def _add_common_job_flags(p: argparse.ArgumentParser, time_required: bool = True
     p.add_argument("-t", "--time", required=time_required, metavar="DUR", help="HARD walltime limit (30s, 15m, 2h, 90=min, 1:30:00); killed on expiry unless --soft-time")
     p.add_argument("-J", "--job-name", dest="job_name", metavar="NAME", help="short job name shown in mqueue/macct")
     p.add_argument("--comment", metavar="TEXT", help="one-line description of what this job does")
-    p.add_argument("-A", "--account", metavar="AGENT", help="agent name; decides the priority level (default: $GPU_HOLDER or user)")
+    p.add_argument("-A", "--account", metavar="AGENT", help="agent name; decides the priority level (default: $GPU_HOLDER; required in an agent's shell)")
     p.add_argument("-p", "--partition", default="default", choices=config.PARTITIONS, help="default (run now) or night (night window only)")
     p.add_argument("-d", "--dependency", metavar="DEP", help="wait for job(s): afterok:<id>[,<id>] or afterany:<id>")
     p.add_argument("-b", "--begin", metavar="TIME", help="defer start until +30m, HH:MM, or ISO timestamp")
@@ -612,12 +666,14 @@ WHAT_TO_BOOK = (
     "What to book (exactly one is required):\n"
     "  -G               GPU work: training, eval, anything that touches the GPU or the local\n"
     "                   model server. One GPU job at a time; takes .gpu-lock. Does not block CPU jobs.\n"
-    "  -c [N]           CPU work: tests, builds, CPU batches. Any number run at once; only ever\n"
-    "                   waits for an --exclusive run. N is a hint passed as " + config.env_name("CPUS_PER_TASK") + ".\n"
+    "  -c [N]           CPU work: tests, builds, CPU batches. Any number run at once; waits only for\n"
+    "                   an --exclusive run, or (MachineBusy) while a higher level's job runs and the\n"
+    "                   CPUs are full. N is a hint passed as " + config.env_name("CPUS_PER_TASK") + ".\n"
     "                   Neural Engine (Core ML) work books -c too; time it with --exclusive.\n"
     "  --exclusive      timing/benchmark runs that need a quiet machine: starts when nothing else\n"
     "                   runs; nothing else starts while it runs.\n"
     "  (nothing)        reading files, git, single-file checks: run them directly, not through a queue.\n\n"
+    "Submit once, even when busy. matcha queues the job automatically. Queue time does not count.\n"
     "Walltime (-t / --time) is a HARD limit: at the limit the job's process group gets\n"
     "SIGTERM, then SIGKILL after --grace (30s), and the job ends as TIMEOUT. --soft-time warns instead.\n"
 )
@@ -700,13 +756,26 @@ def _m_parser(prog: str) -> argparse.ArgumentParser:
     return p
 
 
+def cmd_web(args: argparse.Namespace) -> int:
+    from .web.server import serve
+
+    try:
+        serve(args.port, args.usage_log)
+    except KeyboardInterrupt:
+        pass
+    except OSError as exc:
+        print(f"matcha web: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_overview(_args: argparse.Namespace) -> int:
     print(_umbrella_parser().description)
     return 0
 
 
 def _umbrella_parser() -> argparse.ArgumentParser:
-    """`matcha` itself: what Slurm has no command for (test, logs, levels, asked)."""
+    """`matcha` itself: additional tools (web, test, logs, levels, asked)."""
     desc = (
         f"{config.PROG} — a job queue for one Mac's GPU and CPU.\n\n"
         "Commands:\n"
@@ -719,7 +788,8 @@ def _umbrella_parser() -> argparse.ArgumentParser:
         "  minfo     daemon, .gpu-lock, power, night window\n"
         "  mcontrol  `mcontrol show job JOBID`\n\n"
         f"More, as `{config.PROG} <verb>`:\n"
-        f"  {config.PROG} test     p0 user test: starts now, pauses or cancels conflicting jobs\n"
+        f"  {config.PROG} web      local dashboard and menu bar data on 127.0.0.1:8765\n"
+        f"  {config.PROG} test     hold the GPU (or -c / --exclusive) at p1 for a manual test, until `mcancel`\n"
         f"  {config.PROG} logs     print or follow a job's log\n"
         f"  {config.PROG} levels   list or set agents' priority levels\n"
         f"  {config.PROG} asked    for cooperative jobs: has anyone asked me to yield?\n\n"
@@ -729,10 +799,15 @@ def _umbrella_parser() -> argparse.ArgumentParser:
     ap.set_defaults(fn=cmd_overview)
     sub = ap.add_subparsers(dest="cmd", metavar="<verb>")
 
-    ts = sub.add_parser("test", help="p0 user interactive test: starts immediately, suspends or cancels conflicting jobs")
+    web = sub.add_parser("web", help="serve the dashboard on localhost")
+    web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--usage-log", type=Path, metavar="DIR", help="also record hardware samples in daily JSONL files")
+    web.set_defaults(fn=cmd_web)
+
+    ts = sub.add_parser("test", help=f"hold the GPU (or -c / --exclusive) at p{config.TEST_LEVEL} for a manual test, until `mcancel`")
     _add_resource_flags(ts)
     ts.add_argument("-t", "--time", metavar="DUR", help="optional hard limit (default: until `mcancel`)")
-    ts.add_argument("--preempt", choices=("stop", "cancel"), default="stop", help="SIGSTOP+resume (default) or cancel conflicting jobs")
+    ts.add_argument("-A", "--account", metavar="AGENT", help="agent name (default: $GPU_HOLDER; required in an agent's shell)")
     ts.add_argument("-J", "--job-name", dest="job_name", metavar="NAME", help="label")
     ts.add_argument("--comment", metavar="TEXT", help="what you are testing")
     ts.set_defaults(fn=cmd_test)

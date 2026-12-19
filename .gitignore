@@ -4,3 +4,10 @@ __pycache__/
 .venv/
 runs/
 local/
+.env
+.env.*
+.DS_Store
+.ruff_cache/
+build/
+dist/
+*.egg-info/

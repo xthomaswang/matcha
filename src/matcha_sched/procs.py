@@ -1,7 +1,7 @@
 """Process control: starting, watching, stopping and finalising job processes, one scheduling pass at a time.
 
 Owns: the JobControl mixin of the daemon (launch with the GPU lock and the job environment, reaping, hard
-walltimes, SIGTERM/SIGKILL stops, SIGSTOP/SIGCONT for p0 tests, cron children, dependencies, adopting jobs
+walltimes, SIGTERM/SIGKILL stops, SIGSTOP/SIGCONT for p0 jobs, cron children, dependencies, adopting jobs
 after a daemon restart), the per-job files beside the log (exit status, the submitter's environment) and
 applying the decisions of sched.py to the database.
 Does not own: the decisions themselves (sched.py), the RPC server (server.py), daemon lifecycle (daemon.py).
@@ -67,6 +67,11 @@ def power_ok() -> tuple[bool, str]:
         return (src == "ac" or pct >= 40), f"{pct}% {src}"
     except (OSError, subprocess.TimeoutExpired):
         return True, "unknown"
+
+
+def cpu_full(recent: int) -> bool:
+    """Whether the CPUs are full: the 1-minute load average, plus `recent` jobs too new to show in it, exceeds the cores."""
+    return os.getloadavg()[0] + recent > (os.cpu_count() or 1)
 
 
 def _parse_dependency(dep: str | None) -> tuple[str, list[int]] | None:
@@ -172,6 +177,7 @@ class JobControl:
             now = ref_dt.timestamp()
             with db.connect(autocommit=True) as conn:  # starting and stopping processes cannot be rolled back
                 self._reap_finished(conn, now)
+                self._resume_preempted(conn, now)
                 self._enforce_walltimes(conn, now)
                 self._spawn_cron_jobs(conn, ref_dt)
                 self._resolve_dependencies(conn, now)
@@ -248,17 +254,19 @@ class JobControl:
         if j["took_lock"]:
             lock.release_lock(j["id"])
         db.record_event(conn, j["id"], final_state, final_reason or "")
-        if j["mode"] == "test":
-            self._resume_preempted(conn, j["id"], now)
 
-    def _resume_preempted(self, conn: Any, test_id: int, now: float) -> None:
+    def _resume_preempted(self, conn: Any, now: float) -> None:
+        # Retry each pass: another tool may still have the lock when the owner finishes.
         rows = db.list_active_jobs(conn)
+        active = {j["id"] for j in rows}
         for v in rows:
-            if v["state"] == "SUSPENDED" and v.get("preempted_by") == test_id:
+            ended_id = v.get("preempted_by")
+            if v["state"] == "SUSPENDED" and ended_id not in active:
                 if v["took_lock"] and "gpu" in config.lane_set(v["lanes"]):
                     err = lock.acquire_lock(v["id"], v["agent"], v["name"], v["time_limit_s"])
                     if err is not None:
-                        db.update_job(conn, v["id"], state_reason=f"WaitLock:{err}")
+                        if v["state_reason"] != f"WaitLock:{err}":
+                            db.update_job(conn, v["id"], state_reason=f"WaitLock:{err}")
                         continue
                 if v["pgid"]:
                     killpg_safe(v["pgid"], signal.SIGCONT)
@@ -270,7 +278,7 @@ class JobControl:
                     preempted_by=None,
                     state_reason=None,
                 )
-                db.record_event(conn, v["id"], "RESUMED", f"test {test_id} ended")
+                db.record_event(conn, v["id"], "RESUMED", f"job {ended_id} ended")
 
     def _begin_stop(self, conn: Any, j: dict[str, Any], now: float, target_state: str, reason: str) -> None:
         if j["mode"] in ("alloc", "test") or not j["pgid"]:
@@ -306,8 +314,9 @@ class JobControl:
                 rc = proc.poll()
                 if rc is None:
                     continue
-                if j["state"] == "COMPLETING" and pgid_alive(pgid):
-                    # Wait until all processes in the process group exit (enforced by stop_deadline)
+                # The wrapper can exit before background children. Keep the booking and
+                # enforce the same deadline until the entire process group has exited.
+                if pgid_alive(pgid):
                     continue
                 self._procs.pop(jid, None)
                 self._finalize_job(conn, j, now, rc=rc)
@@ -557,7 +566,7 @@ class JobControl:
     def _dispatch_with_backfill(self, conn: Any, ref_dt: dt.datetime) -> None:
         now = ref_dt.timestamp()
         active = db.list_active_jobs(conn)
-        reasons = sched.dispatch(active, now, self._blocked(active, ref_dt), lambda j: self._launch_job(conn, j, now))
+        reasons = sched.dispatch(active, now, self._blocked(active, ref_dt), lambda j: self._launch_job(conn, j, now), cpu_full)
         for j in active:
             why = reasons.get(j["id"])
             if why is not None and why != j.get("state_reason"):
@@ -572,23 +581,20 @@ class JobControl:
         cancel_all: bool = False,
         reason: str = "UserCancelled",
     ) -> list[dict[str, Any]]:
+        if sum(map(bool, (job_ids, name, agent, partition, cancel_all))) != 1:
+            raise ValueError("choose exactly one cancel selector: job IDs, name, account, partition or all")
         cancelled: list[dict[str, Any]] = []
         with self._lock:
             now = config.now_ts()
             with db.connect(autocommit=True) as conn:  # signals sent and files removed cannot be rolled back
                 for j in db.list_active_jobs(conn):
-                    match = False
-                    if cancel_all:
-                        match = True
-                    elif job_ids and j["id"] in job_ids:
-                        match = True
-                    elif name and fnmatch.fnmatchcase(j["name"], name):
-                        match = True
-                    elif agent and j["agent"].lower() == agent.lower():
-                        match = True
-                    elif partition and j["partition"] == partition:
-                        match = True
-                    if not match:
+                    if job_ids and j["id"] not in job_ids:
+                        continue
+                    if name and not fnmatch.fnmatchcase(j["name"], name):
+                        continue
+                    if agent and j["agent"].lower() != agent.lower():
+                        continue
+                    if partition and j["partition"] != partition:
                         continue
                     if j["state"] in ("PENDING", "SCHEDULED"):
                         self._finalize_job(conn, j, now, rc=None, default_state="CANCELLED", reason=reason)

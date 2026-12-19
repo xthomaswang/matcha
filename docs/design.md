@@ -23,6 +23,14 @@ Measurements on the same machine on 2026-12-01 (macOS 27.2 build 26B123, Xcode 2
 So CPU jobs now run together, and only a job that needs a quiet machine asks for one (`--exclusive`). `-c N` is
 kept as a hint for the job's worker count rather than a reservation matcha cannot enforce.
 
+One case was left open: an important job that saturates the machine. On 2026-12-06 the owner's p1 jobs kept
+the load average at 23.6 on 18 cores, and other agents' tests still started at once. A CPU job of a lower level
+now waits while a higher level's job runs and the load average is above the core count (see
+[scheduling](scheduling.md)). The load average costs one system call; the declared `-c N` is not used, because
+in 703 CPU jobs since the switch only 9 gave one. In the five days of usage samples before the change, more than
+12 busy processes were seen 2.6% of the time, almost all of it that evening, and the rule would have held back
+none of the 2480 CPU jobs started in those days.
+
 ## What a job inherits
 
 A job gets its environment from the shell that submitted it, and its priority and open-file limit from the daemon.
@@ -54,7 +62,7 @@ raises its own limit when it starts (to 1048576, or to 10240 if macOS refuses th
   replaces an array.
 - **Flags inside a script**: flags go on the command line; one place to look.
 - **Fairshare**: priority is the agent's configured level, which is what the owner of the machine wants to say.
-- **Users**: everything runs as one user; accounts are agent names.
+- **Users**: everything runs as one user; accounts are agent names, and `user` is the owner at their own terminal.
 - **A Neural Engine lane**: Neural Engine work books `-c` and runs beside a GPU job. On an M5 Max, continuous
   embedding on the Neural Engine slowed a 27B model decoding on the GPU by about 10%; the same work on the GPU
   slowed it by 54–68%. macOS also shows which processes use the Neural Engine, not how much each one uses.

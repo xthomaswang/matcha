@@ -77,6 +77,7 @@ def dispatch(
     now: float,
     blocked: Callable[[Job], str | None],
     launch: Callable[[Job], bool],
+    cpu_full: Callable[[int], bool] = lambda recent: False,
 ) -> dict[int, str]:
     """Walk pending jobs in priority order and start those that may run; return {job id: reason} for the rest.
 
@@ -84,6 +85,8 @@ def dispatch(
     start reserves its expected start; a later job that conflicts with a reservation starts only if its time
     limit ends before that start (backfill), so a pending exclusive job is not starved by a stream of CPU jobs.
     `launch(job)` starts a job and returns False if it could not (e.g. the GPU lock is held outside matcha).
+    A CPU job waits (MachineBusy) while a job of a higher level runs and `cpu_full(recent)` says the CPUs are
+    full; `recent` counts jobs started in the last minute, which the load average does not show yet.
     """
     reasons: dict[int, str] = {}
     running_like = [j for j in active if j["state"] in RUNNING_STATES]
@@ -96,10 +99,18 @@ def dispatch(
             and conflicts(r["lanes"], candidate["lanes"])
         ]
 
+    def _held(candidate: Job) -> bool:
+        if candidate["lanes"] != "cpu":
+            return False
+        if not any(r["state"] == "RUNNING" and r["priority"] < candidate["priority"] for r in running_like):
+            return False
+        recent = sum(1 for r in running_like if r["state"] == "RUNNING" and r.get("started_at") and now - float(r["started_at"]) < 60)
+        return cpu_full(recent)
+
     # (lanes, reserved start) of pending jobs ahead in line that could not start yet
     reservations: list[tuple[str, float]] = []
     for j in (j for j in active if j["state"] == "PENDING"):
-        why = blocked(j)
+        why = blocked(j) or ("MachineBusy" if _held(j) else None)
         if why:
             reasons[j["id"]] = why
             continue
@@ -132,9 +143,9 @@ def dispatch(
 def preemptions(active: list[Job], blocked: Callable[[Job], str | None]) -> list[tuple[str, Job, Job, str]]:
     """Which running jobs give way to which pending ones: [(action, victim, waiter, target state)].
 
-    action is "suspend" (SIGSTOP until the p0 test ends) or "stop" (SIGTERM, then the victim goes to the target
-    state: PENDING to be requeued, or PREEMPTED). A p0 test takes every conflicting job; p1/p2 stop conflicting
-    --requeue jobs only when all of them have a lower priority.
+    action is "suspend" (SIGSTOP until the p0 job ends) or "stop" (SIGTERM, then the victim goes to the target
+    state: PENDING to be requeued, or PREEMPTED). A p0 job (the owner's) takes every conflicting job; p1/p2 stop
+    conflicting --requeue jobs only when all of them have a lower priority.
     """
     out: list[tuple[str, Job, Job, str]] = []
     running = [j for j in active if j["state"] == "RUNNING"]
@@ -145,7 +156,7 @@ def preemptions(active: list[Job], blocked: Callable[[Job], str | None]) -> list
         if not victims:
             continue
         if w["priority"] == 0:
-            # User p0 test: preempt all overlapping RUNNING jobs immediately
+            # The owner's p0 job: preempt all overlapping RUNNING jobs immediately
             for v in victims:
                 if v["priority"] == 0:
                     continue
@@ -164,7 +175,7 @@ def preemptions(active: list[Job], blocked: Callable[[Job], str | None]) -> list
     return out
 
 
-def asked(active: list[Job], now: float, jid: int | None, agent: str | None) -> tuple[str, str] | None:
+def asked(active: list[Job], now: float, jid: int | None, agent: str | None, blocked: Callable[[Job], str | None]) -> tuple[str, str] | None:
     """`matcha asked`: (stop-now|wrap-up, why) if job `jid` (or `agent`'s running job) is asked to yield, else None."""
     mine_list = [
         j for j in active
@@ -175,9 +186,9 @@ def asked(active: list[Job], now: float, jid: int | None, agent: str | None) -> 
         return None
     mine = mine_list[0]
     if mine["state"] == "SUSPENDED" and mine.get("preempted_by"):
-        return ("stop-now", f"user test (job {mine['preempted_by']})")
+        return ("stop-now", f"the owner's job {mine['preempted_by']}")
     for w in active:
-        if w["state"] != "PENDING":
+        if w["state"] != "PENDING" or blocked(w):
             continue
         if not conflicts(w["lanes"], mine["lanes"]):
             continue

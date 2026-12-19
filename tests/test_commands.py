@@ -55,7 +55,7 @@ def sandbox_env(tmp_path: Path, sock_dir: str, **extra: str) -> dict[str, str]:
     The socket lives in a short /tmp directory: macOS limits unix socket paths to about 104 characters.
     """
     cfg = tmp_path / "config.json"
-    cfg.write_text(json.dumps({"agents": {"urgent_main": {"level": 1, "match": ["urgent"]}}}))
+    cfg.write_text(json.dumps({"agents": {"urgent_main": {"level": 1, "match": ["urgent"]}}, "owner_check": False}))
     e = {
         **os.environ,
         "MATCHA_CONFIG": str(cfg),
@@ -126,7 +126,7 @@ def test_cli_validation_and_help(env: dict[str, str], tmp_path: Path) -> None:
     assert run_matcha(env, "matcha").returncode == 0 and "mrun" in run_matcha(env, "matcha").stdout
     for cmd in ("mrun", "mbatch", "malloc", "mqueue", "mcancel", "macct", "minfo", "mcontrol"):
         assert run_matcha(env, cmd, "--help").returncode == 0
-    for verb in ("test", "logs", "levels", "asked"):
+    for verb in ("test", "logs", "levels", "asked", "web"):
         assert run_matcha(env, "matcha", verb, "--help").returncode == 0
 
     # missing resource flag -> exit 2
@@ -276,7 +276,7 @@ def test_submitter_environment_stays_in_a_private_file(env: dict[str, str], tmp_
 
 
 def test_priority_and_preemption(env: dict[str, str], tmp_path: Path) -> None:
-    # 1. p0 `test` SIGSTOPs running p3 job and resumes it on cancel
+    # 1. the owner's p0 job SIGSTOPs a running p3 job, which resumes when it ends
     marker = tmp_path / "resumed.txt"
     p3_script = (
         "import time; time.sleep(1.5); "
@@ -286,15 +286,19 @@ def test_priority_and_preemption(env: dict[str, str], tmp_path: Path) -> None:
     wait_job(env, jid, {"RUNNING"})
     assert Path(env["GPU_LOCK"]).exists()
 
-    t_res = run_matcha(env, "matcha", "test", "-G", "-t", "30s", "--preempt", "stop")
-    assert t_res.returncode == 0
-    test_id = int(t_res.stdout.split()[0])
+    gate = tmp_path / "owner-done"
+    owner_script = f"import os, time\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.05)"
+    owner = submit_id(env, "-G", "-t", "1m", "-J", "owner", "--", sys.executable, "-c", owner_script)  # no -A: the owner
     wait_job(env, jid, {"SUSPENDED"})
-    assert not Path(env["GPU_LOCK"]).exists()  # yielded while paused
-
-    assert run_matcha(env, "mcancel", str(test_id)).returncode == 0
+    assert wait_job(env, owner, {"RUNNING"})["priority"] == 0
+    gate.write_text("x")
+    wait_job(env, owner, {"COMPLETED"})
     wait_job(env, jid, {"COMPLETED"})
     assert marker.read_text() == "done"
+
+    t_res = run_matcha(env, "matcha", "test", "-c", "-t", "30s", "-A", "tester_main")
+    assert t_res.returncode == 0 and "p1" in t_res.stdout, t_res.stdout + t_res.stderr
+    assert run_matcha(env, "mcancel", t_res.stdout.split()[0]).returncode == 0
 
     # 2. p1 preempts a --requeue p3 job, runs first, then p3 runs again
     flag = tmp_path / "p3_runs.txt"
@@ -406,3 +410,51 @@ def test_python39_compatibility(tmp_path: Path) -> None:
         finally:
             proc.terminate()
             proc.wait(timeout=5)
+
+
+def test_normal_exit_keeps_booking_until_background_process_finishes(env: dict[str, str], tmp_path: Path) -> None:
+    marker = tmp_path / "release"
+    child = f"import time,os\nwhile not os.path.exists({str(marker)!r}): time.sleep(.05)"
+    parent = f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {child!r}]); sys.exit(7)"
+    jid = submit_id(env, "-A", "job-a", "-G", "-t", "20s", "--", sys.executable, "-c", parent)
+    try:
+        deadline = time.monotonic() + 5
+        while not (tmp_path / "logs" / f"job-{jid}.exit").exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert (tmp_path / "logs" / f"job-{jid}.exit").read_text().strip() == "7"
+        second = submit_id(env, "-A", "job-b", "-G", "-t", "10s", "--", "true")
+        assert wait_job(env, second, {"PENDING", "COMPLETED"})["state"] == "PENDING"
+        assert "holder: job-a" in Path(env["GPU_LOCK"]).read_text()
+        assert run_matcha(env, "mcancel", "-A", "job-b", str(jid)).returncode == 2
+    finally:
+        marker.touch()
+    assert wait_job(env, jid, {"FAILED"})["exit_code"] == 7
+    wait_job(env, second, {"COMPLETED"})
+
+
+def test_submit_immediately_streams_result_after_higher_priority_job(env: dict[str, str], tmp_path: Path) -> None:
+    gate = tmp_path / "finish"
+    cmd = f"import os,time\nwhile not os.path.exists({str(gate)!r}): time.sleep(.05)"
+    blocker = submit_id(env, "-G", "-t", "15s", "-A", "first", "--", sys.executable, "-c", cmd)
+    normal = popen_matcha(env, "mrun", "-G", "-t", "10s", "-A", "normal", "--", sys.executable, "-c",
+                          "import sys; print('output'); sys.exit(4)")
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            queue = json.loads(run_matcha(env, "mqueue", "--json").stdout)["jobs"]
+            if any(j["agent"] == "normal" and j["state"] == "PENDING" for j in queue):
+                break
+        else:
+            pytest.fail("foreground job was never queued")
+        urgent = submit_id(env, "-G", "-t", "15s", "-A", "urgent", "--", "true")
+        queue = json.loads(run_matcha(env, "mqueue", "--json").stdout)["jobs"]
+        assert [j["id"] for j in queue if j["state"] == "PENDING"] == [urgent, queue[-1]["id"]]
+        assert queue[-1]["agent"] == "normal"
+    finally:
+        gate.touch()
+    out, err = normal.communicate(timeout=10)
+    assert normal.returncode == 4 and "output" in out and "in queue" in err
+    history = json.loads(run_matcha(env, "macct", "--json").stdout)
+    times = {j["id"]: j for j in history}
+    assert times[blocker]["ended_at"] <= times[urgent]["started_at"]
+    assert times[urgent]["ended_at"] <= times[queue[-1]["id"]]["started_at"]

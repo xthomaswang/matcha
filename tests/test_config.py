@@ -100,3 +100,17 @@ def test_the_autostart_hint_names_launchd_when_launchd_starts_the_daemon(tmp_pat
     (tmp_path / "Library" / "LaunchAgents" / "test.matchad.plist").write_text("")
     with pytest.raises(protocol.DaemonError, match=rf"start it with `launchctl kickstart gui/{os.getuid()}/test.matchad`"):
         protocol.ensure_daemon()
+
+
+def test_cancel_socket_outlasts_daemon_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = []
+
+    def connect(timeout):
+        seen.append(timeout)
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(protocol, "_connect", connect)
+    for wait in (False, True):
+        with pytest.raises(ConnectionRefusedError):
+            protocol.rpc("cancel", {"ids": [42], "wait": wait}, autostart=False)
+    assert seen[0] == 15 and seen[1] > protocol.CANCEL_WAIT

@@ -34,6 +34,7 @@ def d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> daemon.MatchaDaemon:
     monkeypatch.setenv("GPU_LOCK", str(tmp_path / "gpu-lock"))
     monkeypatch.setenv("MATCHA_AUTOSTART", "0")
     monkeypatch.setenv("MATCHA_NOW", T0)
+    monkeypatch.setattr(procs, "cpu_full", lambda recent: False)  # not this machine's load average
     db.init_db()
     return daemon.MatchaDaemon()
 
@@ -76,6 +77,38 @@ def test_cpu_and_gpu_do_not_wait_for_each_other(d: daemon.MatchaDaemon) -> None:
     end(d, g)
     g2 = book(d, "gpu")  # a GPU job starts while a CPU job runs
     assert st(g2)[0] == "RUNNING"
+
+
+def test_a_lower_level_cpu_job_waits_while_a_higher_level_job_runs_and_the_cpus_are_full(
+    d: daemon.MatchaDaemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[int] = []
+    full = [True]
+    monkeypatch.setattr(procs, "cpu_full", lambda recent: asked.append(recent) is None and full[0])
+    db.set_level("urgent_main", 1)
+    hi = book(d, "gpu", agent="urgent_main")
+    lo = book(d, "cpu")
+    same = book(d, "cpu", agent="urgent_main")  # the same level does not wait
+    assert st(hi)[0] == st(same)[0] == "RUNNING"
+    assert st(lo) == ("PENDING", "MachineBusy")
+    assert asked and asked[0] == 1  # the p1 job started this minute counts on top of the load average
+    full[0] = False
+    d.tick()
+    assert st(lo)[0] == "RUNNING"
+
+
+def test_a_full_machine_holds_no_cpu_job_without_a_higher_level_job(d: daemon.MatchaDaemon, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(procs, "cpu_full", lambda recent: True)
+    a, b = book(d, "cpu"), book(d, "cpu")
+    assert st(a)[0] == st(b)[0] == "RUNNING"
+
+
+def test_the_owner_is_p0_and_matcha_test_is_p1(d: daemon.MatchaDaemon) -> None:
+    owner = book(d, "cpu", agent="user")
+    with db.connect() as conn:
+        t = d._job_from_params(conn, {"lanes": "cpu", "time_limit_s": 0, "agent": "tester_main"}, mode="test")
+        assert db.get_job(conn, owner)["priority"] == config.USER_LEVEL == 0
+    assert t["priority"] == config.TEST_LEVEL == 1 and t["agent"] == "tester_main"
 
 
 def test_a_second_gpu_job_waits(d: daemon.MatchaDaemon) -> None:
@@ -281,3 +314,58 @@ def test_a_job_whose_directory_is_gone_does_not_run(d: daemon.MatchaDaemon, tmp_
     with db.connect() as conn:
         log = db.get_job(conn, jid)["log_path"]  # type: ignore[index]
     assert f"working directory {gone} is missing" in Path(log).read_text()
+
+
+def test_resume_retries_when_an_external_tool_temporarily_holds_the_lock(d: daemon.MatchaDaemon) -> None:
+    worker = book(d, "gpu")
+    owner = book(d, "gpu", agent="user")
+    assert st(worker)[0] == "SUSPENDED"
+    d.cancel_jobs(job_ids=[owner])
+    assert lock.acquire_lock(876, "another tool", "busy", 30) is None
+    d.tick()
+    assert st(worker)[0] == "SUSPENDED" and lock.lock_holder() == "another tool"
+    lock.release_lock(876)
+    d.tick()
+    assert st(worker)[0] == "RUNNING" and lock.lock_holder() == "someone"
+
+
+def test_only_an_eligible_waiter_asks_a_job_to_yield(d: daemon.MatchaDaemon, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = book(d, "gpu")
+    db.set_level("urgent", 2)
+    with db.connect() as conn:
+        d._job_from_params(conn, {"agent": "urgent", "lanes": "gpu", "time_limit_s": 60, "begin_at": config.now_ts() + 60}, "alloc")
+    d.tick()
+    assert d._dispatch_rpc("asked", {"id": worker})["asked"] is None
+    monkeypatch.setenv("MATCHA_NOW", at(1))
+    assert d._dispatch_rpc("asked", {"id": worker})["asked"][0] == "wrap-up"
+
+
+def test_cancel_rejects_mixed_selectors_before_acting(d: daemon.MatchaDaemon) -> None:
+    a = book(d, "cpu", agent="a")
+    b = book(d, "cpu", agent="b")
+    for params in ({"ids": [a], "agent": "b"}, {"all": True, "ids": [a]}, {"name": "*", "partition": "default"}):
+        with pytest.raises(ValueError, match="exactly one"):
+            d._dispatch_rpc("cancel", params)
+        assert st(a)[0] == st(b)[0] == "RUNNING"
+    d.cancel_jobs(job_ids=[a, b])
+    assert st(a)[0] == st(b)[0] == "CANCELLED"
+
+
+def test_cancel_by_account_keeps_other_jobs(d: daemon.MatchaDaemon) -> None:
+    a = book(d, "cpu", agent="builder")
+    b = book(d, "cpu", agent="builder-two")
+    assert [j["id"] for j in d.cancel_jobs(agent="BUILDER")] == [a]
+    assert st(b)[0] == "RUNNING"
+
+
+def test_history_cursor_stays_stable_as_new_jobs_finish(d: daemon.MatchaDaemon) -> None:
+    def finish():
+        jid = book(d, "cpu")
+        end(d, jid)
+        return jid
+
+    first, second, third = finish(), finish(), finish()
+    assert [j["id"] for j in d._dispatch_rpc("acct", {"limit": 2})["jobs"]] == [third, second]
+    finish()
+    page = d._dispatch_rpc("acct", {"limit": 2, "before_id": second})
+    assert [j["id"] for j in page["jobs"]] == [first]
