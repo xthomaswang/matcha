@@ -9,6 +9,8 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-238763"></a>
 </p>
 
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
+
 Submit once. matcha runs tests in parallel, gives one job at a time the GPU,
 and schedules waiting jobs by priority, then arrival time.
 
