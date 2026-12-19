@@ -235,6 +235,11 @@ class RpcServer:
         jid = job["id"]
         self.tick()
 
+        # One reader per attached client. Autocommit keeps no snapshot or read lock between polls.
+        with db.connect(autocommit=True) as conn:
+            self._stream_job(conn, sock, jid, buf)
+
+    def _stream_job(self, conn: Any, sock: socket.socket, jid: int, buf: bytearray) -> None:
         last_state = None
         last_reason = None
         offset = 0
@@ -265,18 +270,19 @@ class RpcServer:
                             self.cancel_jobs(job_ids=[jid], reason="UserCancelled")
 
                 # 2. Check current job state & stream log file
-                with db.connect() as conn:
-                    cur = db.get_job(conn, jid)
+                cur = db.get_job(conn, jid)
                 if cur is None:
                     protocol.send_msg(sock, {"type": "error", "error": f"job {jid} vanished"})
                     return
 
                 if (cur["state"], cur.get("state_reason")) != (last_state, last_reason):
                     last_state, last_reason = cur["state"], cur.get("state_reason")
+                    # A cancel or disconnect still wakes recv immediately, even while queued.
+                    sock.settimeout(config.TICK_INTERVAL if last_state == "PENDING" else 0.05)
                     protocol.send_msg(sock, {"type": "status", "job": cur})
 
                 lp = cur.get("log_path")
-                if lp and os.path.exists(lp):
+                if lp and last_state != "PENDING" and os.path.exists(lp):
                     try:
                         with open(lp, "rb") as f:
                             f.seek(offset)

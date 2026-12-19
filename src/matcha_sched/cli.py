@@ -143,12 +143,16 @@ def _resolve_lanes(args: argparse.Namespace) -> str:
     cpus = getattr(args, "cpus_per_task", None)
     if cpus is not None and cpus < 1:
         raise ValueError("--cpus-per-task must be a positive number")
-    return config.parse_lanes(
+    lanes = config.parse_lanes(
         getattr(args, "gpu", False) or gpus is not None,
         getattr(args, "cpu", False) or cpus is not None,
         getattr(args, "gres", None),
         getattr(args, "exclusive", False),
     )
+    if lanes == config.EXCLUSIVE:
+        print(f"[{config.PROG}] --exclusive blocks both CPU and GPU jobs. "
+              "Use it for timing only. For ordinary model runs use -G.", file=sys.stderr)
+    return lanes
 
 
 def _live_elapsed(j: dict[str, Any], now: float) -> float:

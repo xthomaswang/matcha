@@ -285,8 +285,8 @@ def test_a_pass_that_raises_keeps_what_it_already_did(d: daemon.MatchaDaemon, mo
         jid = d._job_from_params(conn, {"lanes": "cpu", "time_limit_s": 60, "command": ["sleep", "30"]}, mode="submit")["id"]
     launch_then_fail = d._dispatch_with_backfill
 
-    def dispatch_then_raise(conn: object, ref_dt: object) -> None:
-        launch_then_fail(conn, ref_dt)
+    def dispatch_then_raise(*args: object) -> None:
+        launch_then_fail(*args)
         raise OSError("disk full")
 
     with monkeypatch.context() as m:
@@ -369,3 +369,49 @@ def test_history_cursor_stays_stable_as_new_jobs_finish(d: daemon.MatchaDaemon) 
     finish()
     page = d._dispatch_rpc("acct", {"limit": 2, "before_id": second})
     assert [j["id"] for j in page["jobs"]] == [first]
+
+
+def test_tick_reuses_read_only_rows_but_refreshes_after_a_timeout(
+    d: daemon.MatchaDaemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running = book(d, EXCL, "2m")
+    waiting = book(d, "cpu")
+    scans = 0
+    read = db.list_active_jobs
+
+    def counted(conn):
+        nonlocal scans
+        scans += 1
+        return read(conn)
+
+    monkeypatch.setattr(db, "list_active_jobs", counted)
+    d.tick()
+    assert scans == 1 and st(waiting)[0] == "PENDING"
+
+    monkeypatch.setenv("MATCHA_NOW", at(3))
+    d.tick()
+    assert st(running)[0] == "TIMEOUT"
+    assert st(waiting)[0] == "RUNNING"  # fresh state, same pass
+
+
+def test_queued_client_reuses_its_reader_and_can_still_disconnect(d: daemon.MatchaDaemon) -> None:
+    import socket
+    from unittest.mock import Mock, patch
+
+    book(d, EXCL)
+    sock = Mock(spec=socket.socket)
+    reads = []
+
+    def receive(_):
+        if len(reads) == 3:
+            return b""  # disconnected while still pending
+        reads.append(connect.call_count)
+        raise socket.timeout()
+
+    sock.recv.side_effect = receive
+    params = {"lanes": "cpu", "time_limit_s": 30, "agent": "builder", "command": ["true"]}
+    with patch.object(db, "connect", wraps=db.connect) as connect:
+        d._handle_follow_run(sock, params, bytearray())
+    assert len(reads) == 3 and len(set(reads)) == 1
+    assert sock.settimeout.call_args.args == (config.TICK_INTERVAL,)
+    assert d._dispatch_rpc("acct", {"agent": "builder"})["jobs"][0]["state"] == "CANCELLED"

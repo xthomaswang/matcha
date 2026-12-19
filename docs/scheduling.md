@@ -14,6 +14,9 @@ There is one rule: **two jobs conflict if either is exclusive or both are GPU jo
 by side. So any number of CPU jobs run together and next to one GPU job; a second GPU job waits; an exclusive job
 waits for everything and blocks everything. The same rule decides starting, backfill, preemption and `matcha asked`.
 
+The CLI prints a reminder on stderr for each `--exclusive` submission. The time limit and priority stay as requested.
+For ordinary GPU evaluations, use `-G` so CPU work can continue.
+
 One exception keeps an important job's CPUs free: a CPU job waits, with the reason `MachineBusy`, while a job of a
 higher level runs and the CPUs are full. Full means the 1-minute load average, plus one for each job started in
 the last minute (the load average has not caught up with them yet), is above the number of cores. Jobs of the same

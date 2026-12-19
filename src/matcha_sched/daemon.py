@@ -124,7 +124,7 @@ class MatchaDaemon(JobControl, RpcServer):
                 self.tick()
             except Exception as exc:
                 print(f"[{config.PROG}d] scheduler tick error: {exc}", file=sys.stderr, flush=True)
-            self._wake.wait(timeout=0.35)
+            self._wake.wait(timeout=config.TICK_INTERVAL)
             self._wake.clear()
 
     def wake(self) -> None:

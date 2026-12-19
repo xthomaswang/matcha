@@ -176,13 +176,23 @@ class JobControl:
             ref_dt = config.now_dt()
             now = ref_dt.timestamp()
             with db.connect(autocommit=True) as conn:  # starting and stopping processes cannot be rolled back
-                self._reap_finished(conn, now)
-                self._resume_preempted(conn, now)
-                self._enforce_walltimes(conn, now)
-                self._spawn_cron_jobs(conn, ref_dt)
-                self._resolve_dependencies(conn, now)
-                self._handle_preemption(conn, ref_dt)
-                self._dispatch_with_backfill(conn, ref_dt)
+                # The lock serializes job changes. Refresh only when an earlier phase wrote to SQLite.
+                active = db.list_active_jobs(conn)
+                for phase, clock in (
+                    (self._reap_finished, now),
+                    (self._resume_preempted, now),
+                    (self._enforce_walltimes, now),
+                    (self._spawn_cron_jobs, ref_dt),
+                    (self._resolve_dependencies, now),
+                    (self._handle_preemption, ref_dt),
+                ):
+                    if not active:
+                        return
+                    changes = conn.total_changes
+                    phase(conn, clock, active)
+                    if conn.total_changes != changes:
+                        active = db.list_active_jobs(conn)
+                self._dispatch_with_backfill(conn, ref_dt, active)
 
     # --- scheduler phases ---
 
@@ -255,13 +265,12 @@ class JobControl:
             lock.release_lock(j["id"])
         db.record_event(conn, j["id"], final_state, final_reason or "")
 
-    def _resume_preempted(self, conn: Any, now: float) -> None:
+    def _resume_preempted(self, conn: Any, now: float, active: list[sched.Job]) -> None:
         # Retry each pass: another tool may still have the lock when the owner finishes.
-        rows = db.list_active_jobs(conn)
-        active = {j["id"] for j in rows}
-        for v in rows:
+        active_ids = {j["id"] for j in active}
+        for v in active:
             ended_id = v.get("preempted_by")
-            if v["state"] == "SUSPENDED" and ended_id not in active:
+            if v["state"] == "SUSPENDED" and ended_id not in active_ids:
                 if v["took_lock"] and "gpu" in config.lane_set(v["lanes"]):
                     err = lock.acquire_lock(v["id"], v["agent"], v["name"], v["time_limit_s"])
                     if err is not None:
@@ -301,8 +310,8 @@ class JobControl:
         )
         db.record_event(conn, j["id"], "COMPLETING", f"{target_state}: {reason}")
 
-    def _reap_finished(self, conn: Any, now: float) -> None:
-        for j in db.list_active_jobs(conn):
+    def _reap_finished(self, conn: Any, now: float, active: list[sched.Job]) -> None:
+        for j in active:
             if j["state"] not in db.RUNNING_STATES:
                 continue
             if j["mode"] not in ("run", "submit"):
@@ -329,8 +338,8 @@ class JobControl:
                 else:
                     self._finalize_job(conn, j, now, rc=None, default_state="FAILED", reason="DaemonRestartLost")
 
-    def _enforce_walltimes(self, conn: Any, now: float) -> None:
-        for j in db.list_active_jobs(conn):
+    def _enforce_walltimes(self, conn: Any, now: float, active: list[sched.Job]) -> None:
+        for j in active:
             if j["state"] == "COMPLETING":
                 deadline = j.get("stop_deadline")
                 if deadline is not None and now >= float(deadline):
@@ -349,9 +358,8 @@ class JobControl:
                 else:
                     self._begin_stop(conn, j, now, target_state="TIMEOUT", reason="TimeLimit")
 
-    def _spawn_cron_jobs(self, conn: Any, ref_dt: dt.datetime) -> None:
+    def _spawn_cron_jobs(self, conn: Any, ref_dt: dt.datetime, active: list[sched.Job]) -> None:
         now = ref_dt.timestamp()
-        active = db.list_active_jobs(conn)
         busy_parents = {
             j["parent_id"]
             for j in active
@@ -400,10 +408,10 @@ class JobControl:
                 continue
             db.update_job(conn, tmpl["id"], next_run_at=nxt)
 
-    def _resolve_dependencies(self, conn: Any, now: float) -> None:
+    def _resolve_dependencies(self, conn: Any, now: float, active: list[sched.Job]) -> None:
         """Mark pending jobs whose dependency is unmet (reason Dependency), clear the mark once it is met, and
         cancel those whose dependency can never be met."""
-        for j in db.list_active_jobs(conn):
+        for j in active:
             if j["state"] != "PENDING":
                 continue
             dep = j.get("dependency")
@@ -438,9 +446,8 @@ class JobControl:
         night_work = sched.night_has_work(active, ref_dt)
         return lambda j: sched.blocked_reason(j, ref_dt, night_work, lambda: power_ok()[0])
 
-    def _handle_preemption(self, conn: Any, ref_dt: dt.datetime) -> None:
+    def _handle_preemption(self, conn: Any, ref_dt: dt.datetime, active: list[sched.Job]) -> None:
         now = ref_dt.timestamp()
-        active = db.list_active_jobs(conn)
         for action, v, w, target in sched.preemptions(active, self._blocked(active, ref_dt)):
             if action == "suspend":
                 if v["pgid"]:
@@ -563,9 +570,8 @@ class JobControl:
         db.record_event(conn, j["id"], "RUNNING", f"pgid={proc.pid}")
         return True
 
-    def _dispatch_with_backfill(self, conn: Any, ref_dt: dt.datetime) -> None:
+    def _dispatch_with_backfill(self, conn: Any, ref_dt: dt.datetime, active: list[sched.Job]) -> None:
         now = ref_dt.timestamp()
-        active = db.list_active_jobs(conn)
         reasons = sched.dispatch(active, now, self._blocked(active, ref_dt), lambda j: self._launch_job(conn, j, now), cpu_full)
         for j in active:
             why = reasons.get(j["id"])

@@ -89,6 +89,7 @@ USER = "user"  # the owner, submitting from their own terminal; agents name them
 USER_LEVEL = 0  # the owner's jobs start at once and pause conflicting ones
 TEST_LEVEL = 1  # `matcha test`
 DEFAULT_GRACE_S = 30
+TICK_INTERVAL = 0.35
 AGENT_RE = r"[a-z0-9][a-z0-9_.-]{0,39}"
 
 LANES: dict[str, set[str]] = {

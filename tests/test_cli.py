@@ -171,3 +171,18 @@ def test_only_the_owners_own_terminal_is_user(monkeypatch: pytest.MonkeyPatch) -
     assert cli._agent_of(argparse.Namespace(account="worker_main")) == "worker_main"
     monkeypatch.setenv("GPU_HOLDER", "worker_main")
     assert cli._agent_of(argparse.Namespace(account=None)) == "worker_main"
+
+
+@pytest.mark.parametrize("prog", ["mrun", "mbatch", "malloc"])
+def test_exclusive_reminder_does_not_change_the_booking(prog: str, capsys: pytest.CaptureFixture[str]) -> None:
+    args = ["-A", "research", "-t", "2h"]
+    for flag in ("-G", "-c", "--exclusive"):
+        params = cli._build_submit_params(cli.parse_args(prog, [*args, flag]))
+        assert params["time_limit_s"] == 7200
+        output = capsys.readouterr()
+        assert not output.out
+        if flag == "--exclusive":
+            assert params["exclusive"] and output.err.count("--exclusive") == 1
+            assert "CPU" in output.err and "GPU" in output.err and "-G" in output.err
+        else:
+            assert not output.err
