@@ -29,9 +29,12 @@ def sock_path() -> Path:
     return config.path("socket")
 
 
+def encode_msg(obj: dict[str, Any]) -> bytes:
+    return (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+
+
 def send_msg(sock: socket.socket, obj: dict[str, Any]) -> None:
-    raw = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
-    sock.sendall(raw)
+    sock.sendall(encode_msg(obj))
 
 
 def recv_line(sock: socket.socket, buf: bytearray) -> dict[str, Any] | None:

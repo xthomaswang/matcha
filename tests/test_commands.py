@@ -5,9 +5,12 @@ import hashlib
 import json
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -458,3 +461,51 @@ def test_submit_immediately_streams_result_after_higher_priority_job(env: dict[s
     times = {j["id"]: j for j in history}
     assert times[blocker]["ended_at"] <= times[urgent]["started_at"]
     assert times[urgent]["ended_at"] <= times[queue[-1]["id"]]["started_at"]
+
+
+def test_a_client_that_reads_slowly_gets_all_output_and_the_job_finishes(env: dict[str, str]) -> None:
+    script = "import sys, time; sys.stdout.write('x' * 400_000); sys.stdout.flush(); time.sleep(.6); print('end'); sys.exit(7)"
+    clients = [popen_matcha(env, "mrun", "-c", "-t", "20s", "-J", f"slow-{i}", "--", sys.executable, "-c", script) for i in range(2)]
+    results = []
+    for client, pause in zip(clients, (.2, 1.5)):  # stops reading while the job runs; until after it has ended
+        out = client.stdout.read(1)
+        time.sleep(pause)
+        out += client.stdout.read()
+        results.append((len(out), out[-4:], client.wait(timeout=10), client.stderr.read()))
+    assert results == [(400_004, "end\n", 7, "")] * 2
+    history = json.loads(run_matcha(env, "macct", "--json").stdout)
+    assert [(j["state"], j["exit_code"]) for j in history] == [("FAILED", 7)] * 2
+
+
+def test_an_interrupt_reaches_the_job_while_its_output_is_not_being_read(env: dict[str, str]) -> None:
+    script = "import sys, time; sys.stdout.write('x' * 400_000); sys.stdout.flush(); time.sleep(60)"
+    client = popen_matcha(env, "mrun", "-c", "-t", "2m", "--", sys.executable, "-c", script)
+    client.stdout.read(1)
+    time.sleep(.5)
+    jid = json.loads(run_matcha(env, "mqueue", "--json").stdout)["jobs"][0]["id"]
+    client.send_signal(signal.SIGINT)
+    assert wait_job(env, jid, {"CANCELLED"})["state_reason"] == "UserCancelled"  # nothing was read meanwhile
+    assert len(client.stdout.read()) == 399_999
+    assert client.wait(timeout=10) == 130
+
+
+def test_commands_that_connect_at_the_same_moment_are_all_answered(env: dict[str, str]) -> None:
+    together = threading.Barrier(32)
+    answers: list[bytes] = []
+
+    def ping() -> None:
+        with socket.socket(socket.AF_UNIX) as s:
+            together.wait()
+            try:
+                s.connect(env["MATCHA_SOCK"])
+                s.sendall(b'{"method":"ping"}\n')
+                answers.append(s.recv(4096)[:10])
+            except OSError as exc:
+                answers.append(repr(exc).encode())
+
+    threads = [threading.Thread(target=ping) for _ in range(32)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert answers == [b'{"ok":true'] * 32

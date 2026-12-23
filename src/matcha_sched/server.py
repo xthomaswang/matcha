@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import select
 import socket
 import socketserver
 import threading
@@ -24,6 +25,7 @@ from .procs import _parse_dependency, power_ok, save_env
 class _UnixServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = socket.SOMAXCONN  # socketserver's 5 refuses agents that submit at the same moment
 
 
 class RpcServer:
@@ -240,26 +242,32 @@ class RpcServer:
             self._stream_job(conn, sock, jid, buf)
 
     def _stream_job(self, conn: Any, sock: socket.socket, jid: int, buf: bytearray) -> None:
+        """Send the job's status and log to its client until it ends, and take the client's cancel requests.
+
+        `out` holds what the client has not taken yet. A client that reads slowly delays only its own output, never
+        the job: nothing is added until `out` is empty, and its requests are still read meanwhile.
+        """
         last_state = None
         last_reason = None
         offset = 0
-        sock.settimeout(0.05)
+        out = bytearray()
+        finished = False  # the last message is in `out`
+        sock.setblocking(False)
+        poller = select.poll()
 
         try:
             while True:
-                # 1. Check incoming client commands or EOF disconnect
-                try:
+                # 1. Wait for room to send, a request or a disconnect; a queued job needs fewer looks at its state
+                poller.register(sock, select.POLLIN | (select.POLLOUT if out else 0))
+                ready = poller.poll(1000 * (config.TICK_INTERVAL if last_state == "PENDING" else 0.05))
+                events = ready[0][1] if ready else 0
+                if events & ~select.POLLOUT:
                     chunk = sock.recv(4096)
                     if chunk == b"":
                         # Client died (e.g. SIGKILL): cancel job immediately!
                         self.cancel_jobs(job_ids=[jid], reason="ClientDisconnected")
                         return
                     buf.extend(chunk)
-                except socket.timeout:
-                    pass
-                except OSError:
-                    self.cancel_jobs(job_ids=[jid], reason="ClientDisconnected")
-                    return
                 while b"\n" in buf:
                     idx = buf.find(b"\n")
                     raw_line = bytes(buf[:idx])
@@ -268,53 +276,38 @@ class RpcServer:
                         msg = json.loads(raw_line.decode("utf-8"))
                         if msg.get("action") == "cancel":
                             self.cancel_jobs(job_ids=[jid], reason="UserCancelled")
+                if events & select.POLLOUT:
+                    del out[: sock.send(out)]
+                if out:
+                    continue
+                if finished:
+                    return
 
-                # 2. Check current job state & stream log file
+                # 2. Queue what is new: the state, then the log up to its end, then the result
                 cur = db.get_job(conn, jid)
                 if cur is None:
-                    protocol.send_msg(sock, {"type": "error", "error": f"job {jid} vanished"})
-                    return
+                    out += protocol.encode_msg({"type": "error", "error": f"job {jid} vanished"})
+                    finished = True
+                    continue
 
                 if (cur["state"], cur.get("state_reason")) != (last_state, last_reason):
                     last_state, last_reason = cur["state"], cur.get("state_reason")
-                    # A cancel or disconnect still wakes recv immediately, even while queued.
-                    sock.settimeout(config.TICK_INTERVAL if last_state == "PENDING" else 0.05)
-                    protocol.send_msg(sock, {"type": "status", "job": cur})
+                    out += protocol.encode_msg({"type": "status", "job": cur})
 
-                lp = cur.get("log_path")
-                if lp and last_state != "PENDING" and os.path.exists(lp):
+                data = b""
+                if cur.get("log_path") and last_state != "PENDING":
                     try:
-                        with open(lp, "rb") as f:
+                        with open(cur["log_path"], "rb") as f:
                             f.seek(offset)
                             data = f.read(65536)
-                            if data:
-                                offset += len(data)
-                                protocol.send_msg(
-                                    sock,
-                                    {"type": "log", "data": base64.b64encode(data).decode("ascii")},
-                                )
                     except OSError:
                         pass
-
-                if cur["state"] in db.TERMINAL_STATES:
-                    # Flush any final bytes written right before exit
-                    if lp and os.path.exists(lp):
-                        try:
-                            with open(lp, "rb") as f:
-                                f.seek(offset)
-                                while True:
-                                    data = f.read(65536)
-                                    if not data:
-                                        break
-                                    offset += len(data)
-                                    protocol.send_msg(
-                                        sock,
-                                        {"type": "log", "data": base64.b64encode(data).decode("ascii")},
-                                    )
-                        except OSError:
-                            pass
-                    protocol.send_msg(sock, {"type": "done", "job": cur})
-                    return
+                if data:
+                    offset += len(data)
+                    out += protocol.encode_msg({"type": "log", "data": base64.b64encode(data).decode("ascii")})
+                elif last_state in db.TERMINAL_STATES:
+                    out += protocol.encode_msg({"type": "done", "job": cur})
+                    finished = True
         except OSError:
             self.cancel_jobs(job_ids=[jid], reason="ClientDisconnected")
 

@@ -396,22 +396,23 @@ def test_tick_reuses_read_only_rows_but_refreshes_after_a_timeout(
 
 def test_queued_client_reuses_its_reader_and_can_still_disconnect(d: daemon.MatchaDaemon) -> None:
     import socket
-    from unittest.mock import Mock, patch
+    import threading
+    import time
+    from unittest.mock import patch
 
     book(d, EXCL)
-    sock = Mock(spec=socket.socket)
-    reads = []
-
-    def receive(_):
-        if len(reads) == 3:
-            return b""  # disconnected while still pending
-        reads.append(connect.call_count)
-        raise socket.timeout()
-
-    sock.recv.side_effect = receive
+    ours, client = socket.socketpair()
     params = {"lanes": "cpu", "time_limit_s": 30, "agent": "builder", "command": ["true"]}
-    with patch.object(db, "connect", wraps=db.connect) as connect:
-        d._handle_follow_run(sock, params, bytearray())
-    assert len(reads) == 3 and len(set(reads)) == 1
-    assert sock.settimeout.call_args.args == (config.TICK_INTERVAL,)
+    with patch.object(db, "connect", wraps=db.connect) as connect, patch.object(db, "get_job", wraps=db.get_job) as look:
+        stream = threading.Thread(target=d._handle_follow_run, args=(ours, params, bytearray()), daemon=True)
+        stream.start()
+        assert b'"PENDING"' in client.recv(65536)
+        connects, looks = connect.call_count, look.call_count
+        time.sleep(3 * config.TICK_INTERVAL)
+        assert connect.call_count == connects
+        assert 1 <= look.call_count - looks <= 4  # one per TICK_INTERVAL, not one per 50 ms
+        client.close()  # disconnected while still pending
+        stream.join(timeout=5)
+    ours.close()
+    assert not stream.is_alive()
     assert d._dispatch_rpc("acct", {"agent": "builder"})["jobs"][0]["state"] == "CANCELLED"
