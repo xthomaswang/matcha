@@ -34,5 +34,10 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.ruff.lint]
+# Mistakes, likely bugs and outdated syntax. Style and line length are left to the author.
+select = ["E", "F", "W", "B", "UP", "I"]
+ignore = ["E501"]
+
 [tool.setuptools.package-data]
 "matcha_sched.web" = ["index.html"]
