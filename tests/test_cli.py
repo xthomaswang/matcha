@@ -83,7 +83,7 @@ def test_spellings_matcha_does_not_take_get_one_line(
 
 
 def test_wrap_runs_through_the_shell() -> None:
-    args = cli.parse_args("mbatch", ["-c", "-t", "1m", "--wrap", "echo hi | wc -c"])
+    args = cli.parse_args("mbatch", ["-A", "builder", "-c", "-t", "1m", "--wrap", "echo hi | wc -c"])
     assert args.wrap == "echo hi | wc -c" and args.command == []
     cmd = ["/bin/sh", "-c", args.wrap]
     assert cli._build_submit_params(args, cmd=cmd)["command"] == ["/bin/sh", "-c", "echo hi | wc -c"]
@@ -95,7 +95,7 @@ def test_relative_chdir_and_output_resolve_as_in_slurm(tmp_path: Path, monkeypat
     here = os.getcwd()
 
     def paths(*flags: str) -> tuple[str, str | None]:
-        p = cli._build_submit_params(cli.parse_args("mbatch", ["-c", "-t", "1m", *flags, "x"]))
+        p = cli._build_submit_params(cli.parse_args("mbatch", ["-A", "builder", "-c", "-t", "1m", *flags, "x"]))
         assert p["env"]["MATCHA_SUBMIT_DIR"] == here
         return p["cwd"], p["output"]
 
@@ -112,7 +112,7 @@ def test_a_missing_chdir_is_refused_at_submission(tmp_path: Path, monkeypatch: p
     monkeypatch.setenv("MATCHA_CONFIG", str(tmp_path / "no-config.json"))
     monkeypatch.setenv("MATCHA_SOCK", str(tmp_path / "none.sock"))
     for prog in ("mrun", "mbatch"):
-        assert cli.main(["-c", "-t", "1m", "-D", "does-not-exist", "--", "true"], prog=prog) == 2
+        assert cli.main(["-A", "builder", "-c", "-t", "1m", "-D", "does-not-exist", "--", "true"], prog=prog) == 2
         err = capsys.readouterr().err
         assert err == f"{prog}: -D/--chdir '{os.getcwd()}/does-not-exist' is not an existing directory\n"
 

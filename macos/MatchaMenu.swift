@@ -47,7 +47,8 @@ struct Usage: Decodable {
     let memory_free_pct: Int?
     let job_cores: [String: Double]?
 }
-struct State: Decodable {
+/// What the page's /api answers. Not named State: before Xcode 27 that would hide SwiftUI's @State.
+struct Snapshot: Decodable {
     let jobs: [Job], holder: String?, usage: Usage?
 }
 
@@ -65,7 +66,7 @@ struct Summary {
     let headline, detail: String
 }
 
-func summarize(_ st: State?) -> Summary {
+func summarize(_ st: Snapshot?) -> Summary {
     guard let st else {
         return Summary(color: .systemGray, headline: "matcha offline", detail: "Start matcha web on port \(port)")
     }
@@ -79,7 +80,7 @@ func summarize(_ st: State?) -> Summary {
 }
 
 final class Model: ObservableObject {
-    @Published var state: State? { didSet { lastUsage = state?.usage ?? lastUsage } }
+    @Published var state: Snapshot? { didSet { lastUsage = state?.usage ?? lastUsage } }
     /// The page withholds a reading once it is old, as on a machine too busy to take one. Show the last one with its time.
     private(set) var lastUsage: Usage?
     @Published var updated: Date?
@@ -89,7 +90,7 @@ final class Model: ObservableObject {
         var req = URLRequest(url: apiURL)
         req.timeoutInterval = 4
         URLSession.shared.dataTask(with: req) { data, _, _ in
-            let st = data.flatMap { try? JSONDecoder().decode(State.self, from: $0) }
+            let st = data.flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
             DispatchQueue.main.async {
                 self.state = st
                 self.updated = st == nil ? nil : Date()
@@ -280,7 +281,7 @@ func aneWho(_ u: Usage) -> String {
 extension String { var nonEmpty: String? { isEmpty ? nil : self } }
 
 struct UsageCard: View {
-    let st: State, u: Usage
+    let st: Snapshot, u: Usage
     var old: Bool { st.usage == nil }
     var body: some View {
         let holders = { (l: String) -> [String] in
@@ -319,7 +320,7 @@ struct UsageCard: View {
 }
 
 struct Header: View {
-    let st: State?
+    let st: Snapshot?
     var body: some View {
         let s = summarize(st)
         HStack {
@@ -336,7 +337,7 @@ struct Slot { let job: Job, start: Double, end: Double }
 
 /// When each job runs at the latest, in queue order: every job is taken to use its whole time limit, so most start earlier.
 /// A job that joins the queue with a higher priority can still delay the others.
-func plan(_ st: State) -> [Slot] {
+func plan(_ st: Snapshot) -> [Slot] {
     let active = st.jobs.filter(\.active)
     let external = st.holder != nil && !active.contains(where: \.usesGPU)  // the GPU is taken outside matcha, for how long is not known
     var slots = active.map { Slot(job: $0, start: -Job.seconds($0.elapsed), end: max(0, Job.seconds($0.limit) - Job.seconds($0.elapsed))) }
@@ -453,7 +454,7 @@ struct Track: View {
 
 /// Who has the GPU and the CPU and what follows, a row per agent, from the runs so far to the end of the queue.
 struct Timeline: View {
-    let st: State
+    let st: Snapshot
     @State private var pointer: Track.Pointer?
     private let maxRows = 8  // so the panel fits the screen; further agents scroll
 
@@ -538,7 +539,7 @@ struct HeldList: View {
 }
 
 struct ScheduleCard: View {
-    let st: State
+    let st: Snapshot
     var body: some View {
         let held = st.jobs.filter { $0.waiting && $0.rank == nil }
         Card(title: "Schedule", trailing: st.jobs.contains { $0.rank != nil } ? "gray: latest times, from the limits" : "") {
@@ -651,9 +652,9 @@ final class Controller: NSObject {
 }
 
 // Read a single snapshot for diagnostics or a preview without installing a status item.
-func fetchOnce() -> State? {
+func fetchOnce() -> Snapshot? {
     guard let data = try? Data(contentsOf: apiURL) else { return nil }
-    return try? JSONDecoder().decode(State.self, from: data)
+    return try? JSONDecoder().decode(Snapshot.self, from: data)
 }
 
 let args = CommandLine.arguments
