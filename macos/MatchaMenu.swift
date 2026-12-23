@@ -10,13 +10,26 @@ let panelWidth: CGFloat = 432
 
 struct Job: Decodable, Identifiable {
     let id, priority: Int
-    let started_at, ended_at: Double?
-    let rank: Int?, age: String?
+    let rank: Int?
     let name, agent, resource, state, elapsed, limit, reason: String
     // Keep the same color when other jobs start or finish.
     var cpuColor: Color { Color(hue: (Double(id) * 0.618034).truncatingRemainder(dividingBy: 1), saturation: 0.60, brightness: 0.93) }
     var waiting: Bool { !active }
     var active: Bool { state == "RUNNING" || state == "COMPLETING" }
+    static let gpu = hex(0x478eea)
+    var tint: Color { resource == "exclusive" ? .purple : resource == "gpu" ? Job.gpu : hex(0x30ad83) }
+    var summary: String { "#\(id) \(name) · \(agent) · P\(priority) · \(state.lowercased()) · \(active ? "\(elapsed) / \(limit)" : reason)" }
+
+    /// "HH:MM:SS" or "MM:SS" in seconds. No limit is infinity; a trailing "~" marks a limit that is only a guess.
+    static func seconds(_ text: String) -> Double {
+        text.replacingOccurrences(of: "~", with: "").split(separator: ":").reduce(0) { $0 * 60 + (Double($1) ?? .infinity) }
+    }
+    var softLimit: Bool { limit.hasSuffix("~") }
+    var usesGPU: Bool { resource != "cpu" }
+    /// The daemon's rule (sched.conflicts): an exclusive job shares with nothing, and the GPU takes one job.
+    func conflicts(_ other: Job) -> Bool {
+        resource == "exclusive" || other.resource == "exclusive" || (usesGPU && other.usesGPU)
+    }
 }
 
 struct Proc: Decodable { let name: String, cores: Double }
@@ -26,8 +39,9 @@ struct AneClient: Decodable { let name: String, job: Int?, job_name: String? }
 /// How busy the machine is (the page samples ps, the graphics driver, IOReport and SMC every few seconds). Percent of the
 /// whole machine; power in watts; the Neural Engine in watts where macOS reads them, else in GB/s of memory traffic.
 struct Usage: Decodable {
+    let at: Double?
     let cpu: Double?, gpu: Double?, gpu_gb: Double?, cores: Int?, cpu_1m: Double?, gpu_1m: Double?
-    let hist: [[Double?]]?  // [cpu %, gpu %, ane (W, else GB/s), total W] per sample, oldest first
+    let hist: [[Double?]]?  // [cpu %, gpu %, ane (W, else GB/s), total W, free memory %] per sample, oldest first
     let top: [Proc]?
     let power_w: Watts?, total_w: Double?, ane_gbs: Double?, ane_clients: [AneClient]?
     let memory_free_pct: Int?
@@ -64,24 +78,10 @@ func summarize(_ st: State?) -> Summary {
     return Summary(color: .systemGreen, headline: "GPU unbooked", detail: detail)
 }
 
-struct Day: Decodable {
-    let jobs: [Job]
-}
-
 final class Model: ObservableObject {
-    @Published var today: [Job]?
-    private var loadedDay = Date.distantPast
-
-    func loadDay() {
-        guard Date().timeIntervalSince(loadedDay) > 15 else { return }
-        loadedDay = Date()
-        URLSession.shared.dataTask(with: apiURL.appendingPathComponent("today")) { data, _, _ in
-            let day = data.flatMap { try? JSONDecoder().decode(Day.self, from: $0) }
-            DispatchQueue.main.async { self.today = day?.jobs }
-        }.resume()
-    }
-
-    @Published var state: State?
+    @Published var state: State? { didSet { lastUsage = state?.usage ?? lastUsage } }
+    /// The page withholds a reading once it is old, as on a machine too busy to take one. Show the last one with its time.
+    private(set) var lastUsage: Usage?
     @Published var updated: Date?
     var changed: (() -> Void)?
 
@@ -281,6 +281,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
 
 struct UsageCard: View {
     let st: State, u: Usage
+    var old: Bool { st.usage == nil }
     var body: some View {
         let holders = { (l: String) -> [String] in
             Array(Set(st.jobs.filter { $0.active && ($0.resource == l || $0.resource == "exclusive") }.map(\.agent))).sorted()
@@ -291,11 +292,17 @@ struct UsageCard: View {
         let aneTop = max(ane.unit == "W" ? 5 : 20, (aneSeries.compactMap { $0 }.max() ?? 0) * 1.1)
         let powerSeries = hist.map { $0.count > 3 ? $0[3] : nil }
         let powerTop = max(100, (powerSeries.compactMap { $0 }.max() ?? 0) * 1.1)
-        Card(title: "In use now", trailing: "line: last 10 min") {
+        Card(title: old ? "In use" : "In use now",
+             trailing: old ? "last reading \(u.at.map { fmt(Date(timeIntervalSince1970: $0), "HH:mm:ss") } ?? "")" : "line: last 10 min") {
             percentMeter("GPU", now: u.gpu, mean: u.gpu_1m, values: hist.map { $0.count > 1 ? $0[1] : nil }, color: hex(0x3b6fd8),
                          holders: holders("gpu"), extra: u.gpu_gb.map { String(format: " · %.1f GB", $0) } ?? "")
             percentMeter("CPU", now: u.cpu, mean: u.cpu_1m, values: hist.map { $0.first ?? nil }, color: hex(0x2f9e6b),
                          holders: [st.jobs.contains(where: \.active) ? "Hover for jobs" : "System"], extra: cores, slices: CPUSlice.slices(st.jobs, u))
+            if let free = u.memory_free_pct {
+                let used = Double(100 - free), gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+                Meter(name: "MEM", share: used / 100, text: "\(100 - free)%", values: hist.map { $0.count > 4 ? $0[4].map { 100 - $0 } : nil },
+                      color: hex(0xe0679a), detail: String(format: "%d%% free · %.0f of %.0f GB in use", free, used / 100 * gb, gb))
+            }
             if u.power_w != nil {
                 Meter(name: "ANE", share: (ane.value ?? 0) / aneTop, text: ane.value.map { String(format: "%.1f %@", $0, ane.unit) } ?? "?", values: aneSeries,
                       top: aneTop, color: hex(0x8a5fd0), detail: aneWho(u) + (ane.unit == "W" ? "" : " · memory traffic, macOS gives no watts"))
@@ -321,221 +328,222 @@ struct Header: View {
             Spacer()
             Text(s.detail).font(.caption).foregroundStyle(.secondary)
         }
-        if let free = st?.usage?.memory_free_pct {
-            Text("Memory free · \(free)%").font(.caption).foregroundStyle(.secondary)
-        }
     }
 }
 
-// Layout by queue position so an exclusive booking spans the GPU and CPU rows once.
-struct ScheduleGrid: View {
-    let st: State
-    private let rowHeight: CGFloat = 76
-    private let gap: CGFloat = 6
+/// A job on the time axis, in seconds from now; infinity where the time is not known.
+struct Slot { let job: Job, start: Double, end: Double }
 
-    func tile(_ job: Job?, resource: String, running: Bool) -> some View {
-        let shared = resource == "exclusive"
-        let tint = shared ? Color.purple : hex(resource == "gpu" ? 0x478eea : 0x30ad83)
-        let external = running && resource == "gpu" && job == nil ? st.holder : nil
-        let filled = job != nil || external != nil
-        let shape = RoundedRectangle(cornerRadius: 7)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                if shared {
-                    Image(systemName: "lock.fill").foregroundStyle(tint)
-                    Text("EXCLUSIVE")
-                } else {
-                    Circle().fill(tint).frame(width: 6, height: 6)
-                    Text(resource.uppercased())
-                }
-                Spacer()
-                if let job { Text("P\(job.priority)").foregroundStyle(.secondary) }
-            }.fontWeight(.semibold)
-            if let j = job {
-                if shared {
-                    Text("GPU + CPU").foregroundStyle(.secondary)
-                    Spacer()
-                }
-                HStack(spacing: 4) {
-                    if let rank = j.rank {
-                        Text("\(rank)").fontWeight(.bold)
-                            .frame(width: 14, height: 14).background(Circle().fill(tint.opacity(0.24)))
-                    }
-                    Text(j.name).font(.system(size: 12, weight: .semibold)).truncationMode(.middle)
-                }
-                HStack(spacing: 4) {
-                    if running { Circle().fill(j.cpuColor).frame(width: 6, height: 6) }
-                    Text("#\(String(j.id)) · \(j.agent)").truncationMode(.middle)
-                }
-                if shared { Spacer() }
-                if j.state == "COMPLETING" {
-                    Text("Stopping")
-                } else if running {
-                    Text("\(j.elapsed) / \(j.limit)").monospacedDigit().foregroundStyle(.secondary)
-                } else if shared {
-                    Text(j.reason).font(.system(size: 11, weight: .semibold)).lineLimit(2)
-                    if let age = j.age { Text("Queued \(age)").monospacedDigit().foregroundStyle(.secondary) }
-                } else {
-                    HStack(spacing: 4) {
-                        Text(j.reason)
-                        Spacer(minLength: 0)
-                        if let age = j.age { Text(age).monospacedDigit() }
-                    }.foregroundStyle(.secondary)
-                }
-            } else if let external {
-                Text(external).fontWeight(.medium)
-                Text("External GPU lock").foregroundStyle(.secondary)
-            } else {
-                Text(running ? "Available" : "No jobs queued").foregroundStyle(.secondary)
-            }
-        }
-        .font(.system(size: 10)).lineLimit(1)
-        .padding(.horizontal, 9).padding(.vertical, 7)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: shared ? 2 * rowHeight + gap : rowHeight)
-        .background(shape.fill(tint.opacity(!filled ? 0 : running ? 0.15 : 0.07)))
-        .overlay(shape.strokeBorder(filled ? tint.opacity(0.55) : Color.secondary.opacity(0.24),
-                                    style: StrokeStyle(lineWidth: 1, dash: filled ? [] : [3, 3])))
-        .help(job.map { "#\($0.id) \($0.name) · \($0.agent) · \($0.state.lowercased()) · \($0.reason)" } ?? "")
+/// When each job runs at the latest, in queue order: every job is taken to use its whole time limit, so most start earlier.
+/// A job that joins the queue with a higher priority can still delay the others.
+func plan(_ st: State) -> [Slot] {
+    let active = st.jobs.filter(\.active)
+    let external = st.holder != nil && !active.contains(where: \.usesGPU)  // the GPU is taken outside matcha, for how long is not known
+    var slots = active.map { Slot(job: $0, start: -Job.seconds($0.elapsed), end: max(0, Job.seconds($0.limit) - Job.seconds($0.elapsed))) }
+    for job in st.jobs.filter({ $0.rank != nil }).sorted(by: { $0.rank! < $1.rank! }) {
+        // A CPU job also waits while jobs of a higher priority fill the CPUs.
+        let ahead = slots.filter { $0.job.conflicts(job) || (!job.usesGPU && $0.job.priority < job.priority) }
+        let start = external && job.usesGPU ? .infinity : ahead.map(\.end).max() ?? 0
+        slots.append(Slot(job: job, start: start, end: start + Job.seconds(job.limit)))
     }
+    return slots
+}
 
-    @ViewBuilder
-    func column(_ jobs: [Job], running: Bool, resources: [String]) -> some View {
-        if let first = jobs.first, first.resource == "exclusive" {
-            tile(first, resource: "exclusive", running: running)
-        } else {
-            VStack(spacing: gap) {
-                ForEach(resources, id: \.self) { resource in
-                    tile(jobs.first { $0.resource == resource }, resource: resource, running: running)
-                }
-            }
-        }
-    }
+func span(_ seconds: Double) -> String {
+    let m = Int((seconds / 60).rounded(.up))
+    return m < 60 ? "\(m) min" : m % 60 == 0 ? "\(m / 60) h" : "\(m / 60) h \(m % 60) min"
+}
 
-    func overflow(_ job: Job) -> some View {
-        HStack(spacing: 5) {
-            if job.active { Circle().fill(job.cpuColor).frame(width: 6, height: 6) }
-            if job.resource == "exclusive" { Image(systemName: "lock.fill").foregroundStyle(.purple) }
-            Text(job.resource.uppercased()).fontWeight(.medium)
-            Text("#\(String(job.id)) \(job.name)").truncationMode(.middle)
-            Spacer(minLength: 2)
-            if job.resource == "exclusive" && job.waiting { Text(job.reason) }
-            Text(job.rank.map { "Queue \($0)" } ?? "Running")
-            Text("· P\(job.priority)")
-        }.frame(height: 16).font(.system(size: 10)).foregroundStyle(.secondary)
-         .lineLimit(1).help("\(job.name) · \(job.agent) · \(job.reason)")
-    }
-
-    var body: some View {
-        let active = st.jobs.filter(\.active)
-        let pending = st.jobs.filter { $0.rank != nil }
-        // A later exclusive stays in queue order below the leading jobs, never in both lanes.
-        let front = pending.first?.resource == "exclusive" ? Array(pending.prefix(1)) :
-            Array(pending.prefix { $0.resource != "exclusive" })
-        let lanes = ["gpu", "cpu"].filter { lane in
-            (lane == "gpu" && st.holder != nil) ||
-            (active + front).contains { $0.resource == lane || $0.resource == "exclusive" }
-        }
-        if lanes.isEmpty {
-            Text("No bookings").font(.caption).foregroundStyle(.secondary)
-        } else {
-            let shown = Set(lanes.flatMap { lane in
-                [active, front].compactMap { group in
-                    group.first { $0.resource == lane || $0.resource == "exclusive" }?.id
-                }
-            })
-            let extra = (active + pending).filter { !shown.contains($0.id) }
-            HStack(spacing: gap) {
-                column(active, running: true, resources: lanes)
-                Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
-                column(front, running: false, resources: lanes)
-            }
-            if extra.count > 2 {
-                ScrollView { VStack(spacing: 1) { ForEach(extra) { overflow($0) } } }.frame(height: 36)
-            } else {
-                ForEach(extra) { overflow($0) }
-            }
-        }
+/// The time axis: the runs so far take a fixed share on the left, the rest reaches to the end of the last job.
+struct Axis {
+    static let past = 0.12
+    let end: Double
+    func x(_ t: Double, _ width: CGFloat) -> CGFloat { width * min(1, max(0, Axis.past + (1 - Axis.past) * t / end)) }
+    /// Round steps, at most four of them.
+    var ticks: [Double] {
+        let steps = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440].map { $0 * 60.0 }
+        return Array(stride(from: 0, through: end, by: steps.first { end / $0 <= 4 } ?? end / 4))
     }
 }
 
-/// Recorded time on this Mac, clipped at midnight. Never extend a run to its time limit.
-struct DayStrip: View {
-    let jobs: [Job]
-    @State private var pointer: CGPoint?
+/// A stretch of one row. Jobs that overlap share it.
+struct Block {
+    var start: Double, end: Double, slots: [Slot]
+
+    static func blocks(_ slots: [Slot]) -> [Block] {
+        let running = slots.filter(\.job.active)
+        var out = [Block]()
+        if let start = running.map(\.start).min(), let end = running.map(\.end).max() { out.append(Block(start: start, end: end, slots: running)) }
+        for s in slots where !s.job.active && s.start.isFinite {
+            if let last = out.last, !last.slots[0].job.active, s.start < last.end {
+                out[out.count - 1].end = max(last.end, s.end)
+                out[out.count - 1].slots.append(s)
+            } else { out.append(Block(start: s.start, end: s.end, slots: [s])) }
+        }
+        return out
+    }
+
+    var text: String {
+        guard slots.count == 1, let s = slots.first else {
+            return "\(slots.count) jobs: " + slots.map(\.job.name).joined(separator: ", ")
+        }
+        let j = s.job, both = j.resource == "exclusive" ? " · GPU + CPU" : ""
+        if j.active { return "#\(j.id) \(j.name)\(both) · \(j.state == "COMPLETING" ? "stopping" : "\(j.elapsed) / \(j.limit)") · P\(j.priority)" }
+        return "#\(j.id) \(j.name)\(both) · by \(fmt(Date(timeIntervalSinceNow: s.start), s.start < 86400 ? "HH:mm" : "MMM d HH:mm")) · limit \(j.limit) · P\(j.priority) · \(j.reason)"
+    }
+}
+
+/// A row of the timeline: one agent's jobs on one resource.
+struct Row {
+    let lane: String, agent: String
+    var slots: [Slot]
+    var key: String { lane + agent }
+}
+
+struct Track: View {
+    let row: Row, axis: Axis
+    @Binding var pointer: Pointer?
+    struct Pointer { let row: String, x, width: CGFloat }
+
+    static func hit(_ p: Pointer, _ row: Row, _ axis: Axis) -> Block? {
+        Block.blocks(row.slots).last { b in
+            let left = axis.x(b.start, p.width)
+            return p.x >= left - 1 && p.x <= max(axis.x(b.end, p.width), left + 3)
+        }
+    }
 
     var body: some View {
-        let now = Date()
-        let day = Calendar.current.dateInterval(of: .day, for: now)!
-        let zero = day.start.timeIntervalSince1970
-        let runs = jobs.filter { $0.started_at != nil && ($0.ended_at ?? now.timeIntervalSince1970) > zero }
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text("Today").fontWeight(.semibold)
-                Spacer()
-                Text("\(runs.count) runs").foregroundStyle(.secondary)
-            }
+        let slots = row.slots, blocks = Block.blocks(slots), running = slots.filter(\.job.active).count, unknown = slots.filter { $0.start.isInfinite }.count
+        HStack(spacing: 6) {
+            Text(row.agent).foregroundStyle(.secondary).truncationMode(.middle).frame(width: 112, alignment: .leading)
+            Text(running > 0 ? "\(running)" : "").frame(width: 16, alignment: .trailing)
             GeometryReader { g in
-                let width = g.size.width - 32
-                let second = day.duration / max(1, width)
-                let gpu = (pointer?.y ?? 0) < 12
-                let at = zero + ((pointer?.x ?? 0) - 32) * second
-                let hits = runs.filter { j in
-                    (j.resource == "exclusive" || j.resource == (gpu ? "gpu" : "cpu")) &&
-                    (j.started_at ?? 0) <= at && (j.ended_at ?? now.timeIntervalSince1970) + second >= at
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(["gpu", "cpu"], id: \.self) { lane in
-                        HStack(spacing: 0) {
-                            Text(lane.uppercased()).frame(width: 32, alignment: .leading)
-                            Canvas { ctx, size in
-                                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.primary.opacity(0.07)))
-                                for j in runs where j.resource == lane || j.resource == "exclusive" {
-                                    let start = max(0, ((j.started_at ?? zero) - zero) / second)
-                                    let end = ((j.ended_at ?? now.timeIntervalSince1970) - zero) / second
-                                    let ink = j.resource == "exclusive" ? Color.purple : hex(lane == "gpu" ? 0x478eea : 0x30ad83)
-                                    let rect = CGRect(x: start, y: 0, width: max(1, end - start), height: size.height)
-                                    ctx.fill(Path(rect), with: .color(ink.opacity(j.active ? 1 : 0.65)))
-                                }
-                                let x = (now.timeIntervalSince1970 - zero) / second
-                                ctx.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)), with: .color(.orange))
-                            }.frame(height: 9).clipShape(RoundedRectangle(cornerRadius: 2))
+                Canvas { ctx, size in
+                    ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.primary.opacity(0.05)))
+                    let now = axis.x(0, size.width)
+                    for b in blocks {
+                        let left = axis.x(b.start, size.width), right = axis.x(b.end, size.width)
+                        let rect = CGRect(x: left, y: 2, width: max(3, right - left - 1), height: size.height - 4)
+                        let job = b.slots[0].job
+                        ctx.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(job.active ? job.tint.opacity(0.45) : .secondary.opacity(0.4)))
+                        if job.active { ctx.fill(Path(roundedRect: CGRect(x: left, y: 2, width: max(3, now - left), height: size.height - 4), cornerRadius: 2), with: .color(job.tint)) }
+                        // A name only where all of it fits; the pointer shows the others.
+                        let label = ctx.resolve(Text(b.slots.count == 1 ? job.name : "\(b.slots.count) jobs").font(.system(size: 9)).foregroundColor(.primary))
+                        let room = CGRect(x: max(left, job.active ? now : left), y: 0, width: 0, height: size.height)
+                        if label.measure(in: size).width + 8 < rect.maxX - room.minX {
+                            ctx.draw(label, at: CGPoint(x: room.minX + 4, y: size.height / 2), anchor: .leading)
                         }
                     }
-                    if let point = pointer, point.x >= 32 {
-                        let names = hits.map { "#\($0.id) \($0.name)" }.joined(separator: " · ")
-                        Text(fmt(Date(timeIntervalSince1970: at), "HH:mm") + "   " + (names.isEmpty ? "—" : names))
-                            .lineLimit(1).monospacedDigit()
-                    } else {
-                        HStack {
-                            Text("00:00"); Spacer(); Text("06"); Spacer(); Text("12"); Spacer(); Text("18"); Spacer(); Text("24:00")
-                        }.padding(.leading, 32)
+                    if unknown > 0 {
+                        ctx.draw(Text("\(unknown) queued, start not known").font(.system(size: 9)).foregroundColor(.secondary),
+                                 at: CGPoint(x: size.width - 4, y: size.height / 2), anchor: .trailing)
                     }
+                    ctx.fill(Path(CGRect(x: now, y: 0, width: 1, height: size.height)), with: .color(.primary))
                 }
                 .contentShape(Rectangle())
                 .onContinuousHover { phase in
-                    if case .active(let p) = phase { pointer = p } else { pointer = nil }
+                    if case .active(let p) = phase { pointer = Pointer(row: row.key, x: p.x, width: g.size.width) } else { pointer = nil }
                 }
-            }.frame(height: 42).foregroundStyle(.secondary)
-        }.font(.system(size: 10))
+            }
+        }
+        .frame(height: 18)
+        .help(slots.map(\.job.summary).joined(separator: "\n"))
+    }
+}
+
+/// Who has the GPU and the CPU and what follows, a row per agent, from the runs so far to the end of the queue.
+struct Timeline: View {
+    let st: State
+    @State private var pointer: Track.Pointer?
+    private let maxRows = 8  // so the panel fits the screen; further agents scroll
+
+    func rows(_ lane: String, _ slots: [Slot]) -> [Row] {
+        slots.reduce(into: []) { out, s in
+            if let i = out.firstIndex(where: { $0.agent == s.job.agent }) { out[i].slots.append(s) } else { out.append(Row(lane: lane, agent: s.job.agent, slots: [s])) }
+        }
+    }
+
+    func lane(_ name: String, _ status: String, _ rows: [Row], _ axis: Axis) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(name).fontWeight(.semibold)
+                Spacer()
+                Text(status).foregroundStyle(.secondary).truncationMode(.middle)
+            }
+            ForEach(rows, id: \.key) { Track(row: $0, axis: axis, pointer: $pointer) }
+        }
+    }
+
+    var body: some View {
+        let slots = plan(st), active = slots.filter(\.job.active), queued = slots.count - active.count
+        let gpu = active.first(where: \.job.usesGPU), cpu = active.filter { $0.job.resource == "cpu" }
+        let last = slots.map(\.end).max() ?? 0, guess = slots.contains(where: \.job.softLimit)
+        let axis = Axis(end: max(600, slots.map(\.end).filter(\.isFinite).max() ?? 0))
+        let gpuRows = rows("GPU", slots.filter(\.job.usesGPU)), cpuRows = rows("CPU", slots.filter { !$0.job.usesGPU })
+        let note = pointer.flatMap { p in (gpuRows + cpuRows).first { $0.key == p.row }.flatMap { Track.hit(p, $0, axis) }?.text }
+        let gpuStatus = gpu.map { $0.job.name + ($0.end.isFinite ? " · \($0.job.softLimit ? "about" : "up to") \(span($0.end)) left" : " · no time limit") }
+            ?? st.holder.map { "held by \($0) outside matcha" } ?? "free"
+        let cpuStatus = gpu?.job.resource == "exclusive" ? "held by \(gpu!.job.name)" : cpu.isEmpty ? "free" : "\(cpu.count) running"
+        let lanes = VStack(alignment: .leading, spacing: 6) {
+            lane("GPU", gpuStatus, gpuRows, axis)
+            lane("CPU", cpuStatus, cpuRows, axis)
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            if !slots.isEmpty {
+                Canvas { ctx, size in
+                    for t in axis.ticks {
+                        let label = ctx.resolve(Text(t == 0 ? "now" : t < 3600 ? "+\(Int(t / 60))m" : "+\((t / 3600).formatted())h").foregroundColor(.secondary))
+                        let x = axis.x(t, size.width)
+                        if x + label.measure(in: size).width <= size.width { ctx.draw(label, at: CGPoint(x: x, y: size.height / 2), anchor: .leading) }
+                    }
+                }.frame(height: 12).padding(.leading, 140)
+            }
+            if gpuRows.count + cpuRows.count > maxRows {
+                ScrollView { lanes }.frame(height: CGFloat(maxRows) * 20 + 44)  // the headings, and half a row to show that it scrolls
+            } else { lanes }
+            if !slots.isEmpty {
+                HStack {
+                    Text(note ?? "\(queued) queued").foregroundStyle(note == nil ? .secondary : .primary)
+                    if note == nil {
+                        Spacer()
+                        if last.isFinite { Text("all done \(guess ? "in about" : "within") \(span(last))").foregroundStyle(.secondary) }
+                    }
+                }.frame(height: 14)
+            }
+        }.font(.system(size: 10)).monospacedDigit().lineLimit(1).onDisappear { pointer = nil }
+    }
+}
+
+/// Jobs that wait for something other than their turn. When there are more than fit, the last line is cut in half to show that the list scrolls.
+struct HeldList: View {
+    let jobs: [Job]
+    private let maxLines = 3
+
+    var body: some View {
+        let lines = VStack(spacing: 1) {
+            ForEach(jobs) { job in
+                HStack(spacing: 5) {
+                    Circle().fill(job.tint).frame(width: 6, height: 6)
+                    Text(job.name).truncationMode(.middle)
+                    Spacer(minLength: 2)
+                    Text(job.reason).foregroundStyle(.secondary)
+                }.frame(height: 16).help(job.summary)
+            }
+        }
+        VStack(alignment: .leading, spacing: 2) {
+            Text("On hold \(jobs.count)").fontWeight(.semibold)
+            if jobs.count > maxLines { ScrollView { lines }.frame(height: (CGFloat(maxLines) + 0.5) * 17) } else { lines }
+        }.font(.system(size: 10)).lineLimit(1)
     }
 }
 
 struct ScheduleCard: View {
     let st: State
-    let today: [Job]?
     var body: some View {
         let held = st.jobs.filter { $0.waiting && $0.rank == nil }
-        Card(title: "Schedule", trailing: "Running → Queue order") {
-            ScheduleGrid(st: st)
-            if let today {
-                Divider()
-                DayStrip(jobs: today + st.jobs.filter(\.active))
-            }
-            if !held.isEmpty {
-                Text("On hold · " + held.map { "#\($0.id) \($0.reason)" }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-            }
+        Card(title: "Schedule", trailing: st.jobs.contains { $0.rank != nil } ? "gray: latest times, from the limits" : "") {
+            Timeline(st: st)
+            if !held.isEmpty { HeldList(jobs: held) }
         }
     }
 }
@@ -547,8 +555,8 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 10) {
             Header(st: model.state)
             if let st = model.state {
-                ScheduleCard(st: st, today: model.today)
-                if let u = st.usage { UsageCard(st: st, u: u) }
+                ScheduleCard(st: st)
+                if let u = model.lastUsage { UsageCard(st: st, u: u) }
             }
             HStack {
                 Button { NSWorkspace.shared.open(pageURL) } label: {
@@ -603,10 +611,7 @@ final class Controller: NSObject {
         model.changed = { [weak self] in self?.paint() }
         paint()
         model.poll()
-        Timer.scheduledTimer(withTimeInterval: pollSeconds, repeats: true) { [weak self] _ in
-            self?.model.poll()
-            if self?.popover.isShown == true { self?.model.loadDay() }
-        }
+        Timer.scheduledTimer(withTimeInterval: pollSeconds, repeats: true) { [weak self] _ in self?.model.poll() }
     }
 
     func paint() {
@@ -627,7 +632,6 @@ final class Controller: NSObject {
             close()
         } else {
             model.poll()
-            model.loadDay()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate()
             popover.contentViewController?.view.window?.makeKey()
@@ -670,9 +674,6 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let dark = args.contains("--dark")
     let model = Model()
     model.state = fetchOnce()
-    if let data = try? Data(contentsOf: apiURL.appendingPathComponent("today")) {
-        model.today = try? JSONDecoder().decode(Day.self, from: data).jobs
-    }
     model.updated = Date()
     MainActor.assumeIsolated {
         let view = Panel(model: model)

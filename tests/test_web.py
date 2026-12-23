@@ -88,14 +88,15 @@ def test_dashboard_limits_mutations_to_local_single_jobs(dashboard):
 
 
 def test_metrics_handle_missing_counters_and_expire_stale_samples(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(metrics, "run", lambda args: "")
+    memory = "System-wide memory free percentage: 40%"
+    monkeypatch.setattr(metrics, "run", lambda args: memory if args == ["memory_pressure"] else "")
     monkeypatch.setattr(metrics, "sample_power", lambda: dict(metrics.NO_POWER))
     monkeypatch.setattr(metrics, "sample_cpu", lambda: 25)
     assert metrics.cpu_pct_from_ticks((0, 0, 0, 0), (2, 1, 7, 0)) == 30
     s = metrics.sample()
     monkeypatch.setattr(metrics, "_history", [s])
     info = metrics.snapshot([])
-    assert info["hist"] == [[25, None, None, None]]
+    assert info["hist"] == [[25, None, None, None, 40]]
     s["at"] = time.time() - 900
     assert metrics.snapshot([]) is None
 
@@ -140,7 +141,7 @@ def test_cpu_totals_use_all_processes_and_hide_unrelated_groups(monkeypatch: pyt
     assert groups == {781: 1.25, 722: 0.8, 998: 0.03}
     assert len(top) == 2
     sample = {"at": time.time(), "groups": groups, "ane_clients": [], "cpu": 10, "gpu": 0,
-              "power_w": {"ane": None}, "ane_gbs": None, "total_w": 0}
+              "power_w": {"ane": None}, "ane_gbs": None, "total_w": 0, "memory_free_pct": 40}
     monkeypatch.setattr(metrics, "_history", [sample])
     jobs = [{"id": 1, "pgid": 781, "state": "RUNNING"}, {"id": 2, "pgid": 722, "state": "RUNNING"},
             {"id": 3, "pgid": 998, "state": "SUSPENDED"}, {"id": 4, "pgid": 556, "state": "RUNNING"}]

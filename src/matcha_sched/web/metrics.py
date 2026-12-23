@@ -372,5 +372,6 @@ def snapshot(jobs: list[dict[str, Any]]) -> dict[str, Any] | None:
     return {
         **last, "job_cores": cores, "cores": os.cpu_count(), "cpu_1m": mean("cpu"), "gpu_1m": mean("gpu"),
         "ane_clients": clients,
-        "hist": [[r["cpu"], r["gpu"], r["power_w"]["ane"] if watts else r["ane_gbs"], r["total_w"]] for r in rows],
+        "hist": [[r["cpu"], r["gpu"], r["power_w"]["ane"] if watts else r["ane_gbs"], r["total_w"], r["memory_free_pct"]]
+                 for r in rows],
     }

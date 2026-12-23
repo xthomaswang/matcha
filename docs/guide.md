@@ -51,8 +51,10 @@ original job before resubmitting. It may still be running.
 ## Menu bar
 
 Run `matcha web` and open [the dashboard](http://127.0.0.1:8765/).
-Check queue order, inspect past runs, cancel a job, or change an agent’s priority
-for future submissions. Press Ctrl-C to stop the dashboard. The scheduler keeps running.
+The schedule is a timeline with a row per agent. Click a row to list its jobs, with
+their place in the queue, CPU use and a cancel button. You can also inspect past runs
+or change an agent’s priority for future submissions. Press Ctrl-C to stop the
+dashboard. The scheduler keeps running.
 
 For the optional menu bar app, leave the web server running and use a second
 terminal in the checkout with Xcode installed.
@@ -62,10 +64,15 @@ terminal in the checkout with Xcode installed.
 ./macos/build/MatchaMenu
 ```
 
-The read-only menu shows running jobs on the left and queue positions on the
-right. Purple jobs span both resources. Hover over the day’s timeline or a colored
-segment of the CPU bar to identify a job. The lighter segment shows other CPU
-activity. Gray is idle.
+The read-only menu draws the same timeline as the dashboard. Running jobs are blue
+on the GPU, green on the CPU and purple on both, solid up to now and lighter up to
+their time limit. Gray blocks are queued jobs, placed as if every job ahead uses its
+whole limit, so most start earlier. A job submitted later with a higher priority can
+still delay them. Jobs on hold are listed below.
+
+Hover over a block or a colored segment of the CPU bar to identify a job. In the CPU
+bar, the lighter segment shows other CPU activity and gray is idle. When the machine
+is too busy to take a new reading, the menu keeps the last one and shows its time.
 
 For another port, use `matcha web --port 8766` and
 `MATCHA_WEB_PORT=8766 ./macos/build/MatchaMenu`. Pass `--print` to the app

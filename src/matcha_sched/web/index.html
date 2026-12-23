@@ -5,7 +5,7 @@
 <title>matcha · Local queue</title>
 <link rel="icon" href="data:,">
 <style>
-:root { color-scheme:dark; --ink:#edf0ec; --muted:#a0aaa6; --edge:#303636; --green:#abdf8e; --card:#191d1e; }
+:root { color-scheme:dark; --ink:#edf0ec; --muted:#a0aaa6; --edge:#303636; --green:#abdf8e; --gpu:#82b9ff; --both:#c6a6ff; --card:#191d1e; }
 * { box-sizing:border-box }
 body { margin:0 auto; padding:32px 26px 56px; max-width:1140px; background:#101314; color:var(--ink);
        font:14px/1.45 -apple-system,BlinkMacSystemFont,sans-serif; font-variant-numeric:tabular-nums }
@@ -58,7 +58,6 @@ p { margin:0 18px 15px }
   article { padding:10px }
   strong { font-size:19px }
   td,th { padding:9px; min-width:76px }
-  td:nth-child(2), td:nth-child(4) { min-width:138px }
 }
 [hidden] {display:none!important}
 nav{display:flex;gap:3px;padding:3px;background:var(--card);border:1px solid var(--edge);border-radius:9px}
@@ -69,9 +68,9 @@ nav a:hover,nav a.selected{color:var(--green);background:#2a362c}
 .lane{display:flex;align-items:center;margin:6px 36px 6px 18px;font-size:11px}
 .lane b{width:48px;color:var(--muted)}
 .rail{position:relative;flex:1;background:#111516;border-radius:4px;overflow:hidden}
-.rail i{position:absolute;height:10px;min-width:2px;border-radius:2px;background:#82b9ff}
+.rail i{position:absolute;height:10px;min-width:2px;border-radius:2px;background:var(--gpu)}
 .rail .cpu{background:var(--green)}
-.rail .exclusive{background:#c6a6ff}
+.rail .exclusive{background:var(--both)}
 .rail i:hover{background:white}
 .rail span{position:absolute;height:100%;width:1px;background:#ffc285;pointer-events:none}
 .axis{position:relative;height:18px;margin:0 36px 0 66px}
@@ -81,7 +80,57 @@ nav a:hover,nav a.selected{color:var(--green);background:#2a362c}
 #pager button{color:var(--ink)}
 #records{max-height:65vh;overflow:auto}
 #records th{position:sticky;top:0}
-#running td,#running th{padding:10px 12px}
+h2 small{margin-left:auto;font-weight:400}
+h2 button,.agent button{color:var(--ink)}
+.group{display:flex;justify-content:space-between;gap:14px;margin:10px 18px 4px;font-size:12px}
+.group span,.note{color:var(--muted)}
+.agent,.ticks{display:grid;grid-template-columns:180px 20px minmax(0,1fr);gap:10px;align-items:center;padding:2px 18px;font-size:12px}
+.agent{cursor:pointer}
+.agent:hover{background:#202626}
+.agent button{padding:0;background:none;border:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agent button::before{content:"▸";display:inline-block;width:16px;color:var(--muted)}
+.agent button[aria-expanded=true]::before{content:"▾"}
+.agent>span{text-align:right}
+.agent .rail{height:22px}
+.agent .rail i{--ink-of:var(--green);display:flex;flex-wrap:wrap;top:3px;height:16px;min-width:3px;overflow:hidden;font-size:11px;line-height:16px;font-style:normal;background:color-mix(in srgb,var(--ink-of) 42%,#111516)}
+.agent .rail .gpu{--ink-of:var(--gpu)}
+.agent .rail .exclusive{--ink-of:var(--both)}
+.agent .rail .queued{background:#4b5453}
+.agent .rail i:hover{outline:1px solid white;outline-offset:-1px}
+.agent .rail i b{height:100%;background:var(--ink-of)}
+.agent .rail i em{padding:0 5px;font-style:normal;white-space:nowrap}
+.agent .rail small{position:absolute;right:6px;line-height:22px}
+.ticks div{position:relative;grid-column:3;height:16px;color:var(--muted);font-size:11px}
+.ticks span{position:absolute}
+.jobs{margin:4px 0 8px;background:#15191a}
+.jobs li{grid-template-columns:minmax(0,1fr) minmax(0,1.1fr) 60px;padding:5px 18px 5px 34px}
+.jobs small{display:inline;margin-left:8px}
+.jobs .usage{justify-content:flex-start;gap:24px}
+.note{display:flex;justify-content:space-between;gap:14px;padding:0 18px 12px;font-size:12px}
+#schedule{padding-bottom:12px}
+.note span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.note .on{color:var(--ink)}
+.note span:last-child{white-space:nowrap}
+ul{margin:0;padding:0;list-style:none;font-size:13px}
+li{display:grid;grid-template-columns:minmax(0,1fr) 300px 60px;gap:4px 14px;align-items:center;padding:10px 18px;border-top:1px solid var(--edge)}
+li>*{min-width:0;overflow-wrap:anywhere}
+li .res{margin-left:5px}
+li small{display:block}
+li>:last-child{text-align:right}
+.usage{display:flex;justify-content:space-between;gap:12px}
+.res{white-space:nowrap;font-size:11px;color:var(--muted)}
+.res::before{content:"";display:inline-block;width:7px;height:7px;margin-right:5px;border-radius:50%;background:var(--green)}
+.res.gpu::before{background:var(--gpu)}
+.res.exclusive::before{background:var(--both)}
+@media(max-width:560px){
+  li{grid-template-columns:minmax(0,1fr) auto;padding:10px 12px}
+  .info{grid-row:2;grid-column:1/-1}
+  .jobs li{grid-template-columns:minmax(0,1fr) auto;padding:6px 12px}
+  .agent,.ticks{grid-template-columns:104px 14px minmax(0,1fr);gap:6px;padding:2px 12px}
+  h2 small{display:none}
+  #all{margin-left:auto}
+  .group,.note{margin-left:0;margin-right:0;padding-left:12px;padding-right:12px}
+}
 </style>
 <header>
   <h1><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
@@ -93,18 +142,19 @@ nav a:hover,nav a.selected{color:var(--green);background:#2a362c}
 <div id="meters"></div>
 <div class="row meta"><span id="lock"></span><span id="memory"></span><span id="top"></span></div>
 <div id="notice" role="status"></div>
+<div id="board">
+<section><h2>Schedule <span class="count" id="ns"></span><small>Gray: latest times, from the limits</small><button id="all"></button></h2>
+<div class="note"><span id="hint"></span><span id="done"></span></div><div id="schedule"></div></section>
+<section id="heldBox" hidden><h2>On hold <span class="count" id="nh"></span></h2><div id="held"></div></section>
+</div>
 <section id="timeline" hidden></section>
-<section><h2>Running <span class="count" id="nr"></span></h2><div class="scroll" id="running"></div></section>
-<section><h2>Schedule <span class="count" id="nw"></span></h2>
-<p>Priority first, then submission time. Independent jobs can run together. Limits cap runtime. Finishing early frees the resource.</p>
-<div class="scroll" id="waiting"></div></section>
-<details><summary>Agent priorities</summary>
-<p>Applies to new jobs matching each prefix. P1 goes first, P5 last. Your terminal keeps P0.</p>
-<div id="rules"></div></details>
 <section id="archive" hidden>
 <div class="row"><h2 id="title"></h2><div id="pager"><button id="newer">Newer</button><small id="page"></small><button id="older">Older</button></div></div>
 <div id="records"></div></section>
 <details id="recentBox"><summary>Recent jobs</summary><div class="scroll" id="recent"></div></details>
+<details><summary>Agent priorities</summary>
+<p>Applies to new jobs matching each prefix. P1 goes first, P5 last. Your terminal keeps P0.</p>
+<div id="rules"></div></details>
 <script>
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;'}[c]));
@@ -112,21 +162,20 @@ const value = (v, unit) => v == null ? '—' : Number(v.toFixed(1)) + unit;
 
 function meters(u) {
   const watts = u?.power_w, aneWatts = watts?.ane != null;
+  const series = i => (u?.hist || []).map(row => row[i]);  // each row is [CPU %, GPU %, ANE, total W, free memory %]
   const cards = [
-    ['GPU', '#82b9ff', value(u?.gpu,'%'), u?.gpu_gb == null ? '' : value(u.gpu_gb,' GB') + ' in use'],
-    ['CPU', '#abdf8e', value(u?.cpu,'%'), u?.cpu == null ? '' : value(u.cpu*u.cores/100, ' of '+u.cores+' cores')],
-    ['ANE', '#c6a6ff', aneWatts ? value(watts.ane,' W') : value(u?.ane_gbs,' GB/s'), aneWatts ? 'Neural Engine' : 'Memory traffic'],
-    ['Power', '#ffc285', value(u?.total_w,' W'), watts?.system == null ? 'Component sum' : 'Whole Mac']
+    ['GPU', '#82b9ff', value(u?.gpu,'%'), u?.gpu_gb == null ? '' : value(u.gpu_gb,' GB') + ' in use', series(1), u?.gpu_1m],
+    ['CPU', '#abdf8e', value(u?.cpu,'%'), u?.cpu == null ? '' : value(u.cpu*u.cores/100, ' of '+u.cores+' cores'), series(0), u?.cpu_1m],
+    ['ANE', '#c6a6ff', aneWatts ? value(watts.ane,' W') : value(u?.ane_gbs,' GB/s'), aneWatts ? 'Neural Engine' : 'Memory traffic', series(2)],
+    ['Power', '#ffc285', value(u?.total_w,' W'), watts?.system == null ? 'Component sum' : 'Whole Mac', series(3)]
   ];
-  $('meters').innerHTML = cards.map(([name,color,reading,detail],i) => {
-    const points = (u?.hist || []).map(row => row[i]);
-    const peak = i<2 ? 100 : Math.max(1,...points)*1.1;
+  $('meters').innerHTML = cards.map(([name,color,reading,detail,points,mean]) => {
+    const peak = reading.endsWith('%') ? 100 : Math.max(1,...points)*1.1;
     let d='', pen=false;
     points.forEach((v,x) => {
       if (v!=null) d += (pen?'L':'M') + x + ' ' + (38-36*Math.min(1,v/peak));
       pen = v!=null;
     });
-    const mean = [u?.gpu_1m,u?.cpu_1m][i];
     const hint = mean == null ? detail : '1 min '+value(mean,'%')+' · '+detail;
     return `<article style="--accent:${color}"><div class="row"><b>${name}</b><strong>${reading}</strong></div>
       <svg viewBox="0 0 ${Math.max(1,points.length-1)} 40" preserveAspectRatio="none" aria-label="${name} trend, up to 10 minutes">
@@ -140,17 +189,126 @@ function meters(u) {
 const stamp = ts => ts == null ? '—' : new Date(ts*1000).toLocaleString([],{
   month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'
 });
-function cpuCell(j,u) {
+function cpuUse(j,u) {
   const v = u?.job_cores?.[j.id];
-  if (v==null) return '<td title="No process sample">—</td>';
+  if (v==null) return '<span title="No process sample">—</span>';
   const pct = Math.min(100,100*v/(u.cores || 1));
-  return `<td class="time" title="${pct.toFixed(1)}% of machine CPU capacity">${v.toFixed(2)} cores
-    <div class="share"><div style="width:${pct}%"></div></div></td>`;
+  return `<span title="${pct.toFixed(1)}% of machine CPU capacity">${v.toFixed(2)} cores
+    <div class="share"><div style="width:${pct}%"></div></div></span>`;
 }
+const needs = (j,more='') => `<span class="res ${j.resource}">${j.resource==='exclusive'?'GPU + CPU':j.resource.toUpperCase()}${more}</span>`;
+const rows = (list, info, held) => '<ul>'+list.map(j=>`<li>
+    <div>${esc(j.name)} ${needs(j,' · P'+j.priority)}<small>#${j.id}${held?' · '+esc(j.agent):''}</small></div>
+    <div class="info">${info(j)}</div>
+    <div>${j.state==='COMPLETING'?'<small>Stopping</small>':`<button data-id="${j.id}" data-name="${esc(j.name)}">Cancel</button>`}</div></li>`).join('')+'</ul>';
+
+const isActive = j => ['RUNNING','COMPLETING'].includes(j.state), usesGPU = j => j.resource!=='cpu';
+// "HH:MM:SS" or "MM:SS". No limit is infinity; a trailing "~" marks a limit that is only a guess.
+const seconds = text => text.replace('~','').split(':').reduce((t,part)=>t*60+(part==='∞'?Infinity:Number(part)),0);
+const span = s => { const m=Math.ceil(s/60), h=Math.floor(m/60); return m<60?m+' min':h+' h'+(m%60?' '+m%60+' min':''); };
+const clock = s => new Date(Date.now()+s*1000).toLocaleString([],{...(s<86400?{}:{month:'short',day:'numeric'}),hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+
+// When each job runs at the latest, in seconds from now and in queue order: every job is taken to use its whole time
+// limit, so most start earlier. Follows sched.conflicts, as plan() in the menu bar app does. Infinity: not known.
+function plan(jobs, holder) {
+  const clash = (a,b) => a.resource==='exclusive' || b.resource==='exclusive' || (usesGPU(a) && usesGPU(b));
+  const slots = jobs.filter(isActive).map(job => {
+    const used = seconds(job.elapsed);
+    return {job, start:-used, end:Math.max(0,seconds(job.limit)-used)};
+  });
+  const outside = holder && !slots.some(s=>usesGPU(s.job));  // the GPU is taken outside matcha, for how long is not known
+  for (const job of jobs.filter(j=>j.rank).sort((a,b)=>a.rank-b.rank)) {
+    // A CPU job also waits while jobs of a higher priority fill the CPUs.
+    const ahead = slots.filter(s=>clash(s.job,job) || (!usesGPU(job) && s.job.priority<job.priority));
+    const start = outside && usesGPU(job) ? Infinity : Math.max(0,...ahead.map(s=>s.end));
+    slots.push({job, start, end:start+seconds(job.limit)});
+  }
+  return slots;
+}
+// The stretches of one row. Jobs that overlap share one.
+function blocks(slots) {
+  const running = slots.filter(s=>isActive(s.job)), out = [];
+  if (running.length) out.push({start:Math.min(...running.map(s=>s.start)), end:Math.max(...running.map(s=>s.end)), slots:running});
+  for (const s of slots) {
+    if (isActive(s.job) || s.start===Infinity) continue;
+    const last = out.at(-1);
+    if (last && !isActive(last.slots[0].job) && s.start<last.end) { last.end=Math.max(last.end,s.end); last.slots.push(s); }
+    else out.push({start:s.start, end:s.end, slots:[s]});
+  }
+  return out;
+}
+function describe(b) {
+  if (b.slots.length>1) return b.slots.length+' jobs: '+b.slots.map(s=>s.job.name).join(', ');
+  const {job:j, start} = b.slots[0], name = `#${j.id} ${j.name}`+(j.resource==='exclusive'?' · GPU + CPU':'');
+  return isActive(j) ? `${name} · ${j.state==='COMPLETING'?'stopping':j.elapsed+' / '+j.limit} · P${j.priority}`
+    : `${name} · starts by ${clock(start)} · limit ${j.limit} · P${j.priority} · ${j.reason}`;
+}
+
+const opened = new Set();  // rows that list their jobs
+let shown, pointed;        // the last data drawn, and the block under the pointer
+function schedule(data) {
+  shown = data;
+  const slots = plan(data.jobs, data.holder), active = slots.filter(s=>isActive(s.job));
+  const end = Math.max(600,...slots.map(s=>s.end).filter(Number.isFinite)), past = 12;  // % of the width for the runs so far
+  const x = t => Math.min(100,Math.max(0,past+(100-past)*t/end));
+  const step = [5,10,15,30,60,120,180,360,720,1440].map(m=>m*60).find(s=>end/s<=4) ?? end/4;
+  let ticks='';
+  for (let t=0; t<=end; t+=step) {
+    const label = t===0?'now':t<3600?`+${t/60}m`:`+${Number((t/3600).toFixed(1))}h`;
+    ticks += `<span style="${x(t)>90?'right:'+(100-x(t)):'left:'+x(t)}%">${label}</span>`;
+  }
+  const keys = [];
+  const group = (lane, status, list) => {
+    const agents = Map.groupBy(list, s=>s.job.agent);
+    return `<div class="group"><b>${lane}</b><span>${esc(status)}</span></div>`+[...agents].map(([agent,own]) => {
+      const key = lane+' '+agent, running = own.filter(s=>isActive(s.job)).length, unknown = own.filter(s=>s.start===Infinity).length;
+      keys.push(key);
+      const bars = blocks(own).map(b => {
+        const job = b.slots[0].job, left = x(b.start), width = x(b.end)-left, done = isActive(job) ? 100*(past-left)/(width||1) : 0;
+        return `<i class="${isActive(job)?job.resource:'queued'}" data-tip="${esc(describe(b))}" data-at="${esc(key)} ${job.id}"
+          style="left:${left}%;width:calc(${width}% - 1px)"><b style="width:${done}%"></b><em>${b.slots.length>1?b.slots.length+' jobs':esc(job.name)}</em></i>`;
+      }).join('');
+      return `<div class="agent" data-row="${esc(key)}"><button aria-expanded="${opened.has(key)}">${esc(agent)}</button><span>${running||''}</span>
+        <div class="rail" aria-hidden="true">${bars}${unknown?`<small>${unknown} queued, start not known</small>`:''}<span style="left:${past}%"></span></div></div>`+
+        (opened.has(key)?`<div class="jobs">${rows(own.map(s=>s.job), j => {
+          if (isActive(j)) return `<div class="usage">${cpuUse(j,data.usage)}<span>${j.elapsed} / ${j.limit}</span></div>`;
+          const {start} = own.find(s=>s.job===j);
+          return `${esc(j.reason)}<small>number ${j.rank} in queue · waited ${j.age}${start===Infinity?'':' · starts by '+clock(start)}</small>`;
+        })}</div>`:'');
+    }).join('');
+  };
+  const gpu = active.find(s=>usesGPU(s.job)), cpu = active.filter(s=>!usesGPU(s.job)).length, guess = slots.some(s=>s.job.limit.endsWith('~'));
+  const focus = document.activeElement?.closest('.agent')?.dataset.row;
+  $('schedule').innerHTML = (slots.length?`<div class="ticks" aria-hidden="true"><div>${ticks}</div></div>`:'')+
+    group('GPU', gpu ? gpu.job.name+(gpu.end===Infinity?' · no time limit':` · ${gpu.job.limit.endsWith('~')?'about':'up to'} ${span(gpu.end)} left`)
+      : data.holder ? `held by ${data.holder} outside matcha` : 'free', slots.filter(s=>usesGPU(s.job)))+
+    group('CPU', gpu?.job.resource==='exclusive' ? 'held by '+gpu.job.name : cpu ? cpu+' running' : 'free', slots.filter(s=>!usesGPU(s.job)));
+  if (focus) [...document.querySelectorAll('.agent')].find(row=>row.dataset.row===focus)?.querySelector('button').focus();
+  if ($('status').className==='off') document.querySelectorAll('#schedule [data-id]').forEach(el=>el.disabled=true);
+  const last = Math.max(0,...slots.map(s=>s.end)), queued = slots.length-active.length, open = keys.some(k=>opened.has(k));
+  $('ns').textContent = `${active.length} running · ${queued} queued`;
+  $('done').textContent = slots.length && last<Infinity ? `all done ${guess?'in about':'within'} ${span(last)}` : '';
+  $('all').hidden = !keys.length; $('all').textContent = open ? 'Hide jobs' : 'Show jobs';
+  $('all').onclick = () => { opened.clear(); if (!open) keys.forEach(k=>opened.add(k)); schedule(shown); };
+  hint();
+}
+function hint() {
+  const block = [...document.querySelectorAll('[data-at]')].find(el=>el.dataset.at===pointed);
+  $('hint').className = block ? 'on' : '';
+  $('hint').textContent = block ? block.dataset.tip : !shown.jobs.some(j=>j.rank) ? 'No jobs queued · Submit ready jobs even when the machine is busy.'
+    : 'Click a row to list its jobs. Hover over a block to identify it.';
+}
+$('schedule').addEventListener('pointerover', e=>{ pointed=e.target.closest('[data-at]')?.dataset.at; hint(); });
+$('schedule').addEventListener('pointerleave', ()=>{ pointed=undefined; hint(); });
+$('schedule').addEventListener('click', e=>{
+  const key=e.target.closest('.agent')?.dataset.row;
+  if (key && !opened.delete(key)) opened.add(key);
+  if (key) schedule(shown);
+});
 function timeline(h, live) {
   const day = h.end-h.start, now=Date.now()/1000;
   const x = t => Math.min(100,Math.max(0,100*(t-h.start)/day));
-  const active = live.filter(j=>['RUNNING','COMPLETING'].includes(j.state));
+  const active = live.filter(isActive);
   const jobs = [...h.jobs,...active].filter(j=>j.started_at!=null).sort((a,b)=>a.started_at-b.started_at);
   const lane = resource => {
     const tracks = [];
@@ -176,13 +334,17 @@ function timeline(h, live) {
     <div class="axis">${ticks}</div>${lane('gpu')}${lane('cpu')}
     <p>Recorded runs · purple uses both resources · vertical line marks now. Short jobs appear as ticks.</p>`;
 }
-function showHistory(h) {
-  const head=['Job','Agent','Resource','Started','Ended','Runtime','State'];
-  $('records').innerHTML=!h.jobs.length?'<div class="empty">No finished jobs</div>':
+function finished(id, jobs) {
+  const head=['Job','Agent','Resource','Started','Ended','Runtime / limit','State'];
+  $(id).innerHTML=!jobs.length?'<div class="empty">No finished jobs</div>':
     '<table><thead><tr>'+head.map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+
-    h.jobs.map(j=>`<tr><td>#${j.id} ${esc(j.name)}</td><td>${esc(j.agent)}</td><td>${esc(j.resource)}</td>
-      <td class="time">${stamp(j.started_at)}</td><td class="time">${stamp(j.ended_at)}</td><td>${j.elapsed}</td>
-      <td class="${j.state.toLowerCase()}">${j.state.toLowerCase()}</td></tr>`).join('')+'</tbody></table>';
+    jobs.map(j=>`<tr><td>#${j.id} ${esc(j.name)}</td><td>${esc(j.agent)}</td><td>${needs(j,' · P'+j.priority)}</td>
+      <td class="time">${stamp(j.started_at)}</td><td class="time">${stamp(j.ended_at)}</td>
+      <td class="time">${j.elapsed} <small>/ ${j.limit}</small></td>
+      <td class="${j.state.toLowerCase()}">${j.state.toLowerCase()}${j.exit_code?` <small>exit ${j.exit_code}</small>`:''}</td></tr>`).join('')+'</tbody></table>';
+}
+function showHistory(h) {
+  finished('records', h.jobs);
   $('older').disabled=!h.before;
   $('newer').disabled=!stack.length;
   $('page').textContent='Page '+(stack.length+1);
@@ -193,7 +355,7 @@ function switchView() {
   stack=[]; historyPage=null; loadedAt=0;
   const mode=view();
   document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('selected',a.hash==='#'+mode));
-  $('timeline').hidden=mode!=='today'; $('archive').hidden=mode==='live'; $('recentBox').hidden=mode!=='live';
+  $('board').hidden=mode==='all'; $('timeline').hidden=mode!=='today'; $('archive').hidden=mode==='live'; $('recentBox').hidden=mode!=='live';
   $('pager').hidden=mode!=='all';
   $('title').textContent=mode==='today'?'Finished today':'All finished jobs';
   $('records').textContent='Loading…'; $('timeline').textContent='';
@@ -229,31 +391,16 @@ $('older').onclick=()=>movePage(true);
 $('newer').onclick=()=>movePage(false);
 window.addEventListener('hashchange',switchView);
 
-function table(id, list, usage) {
-  const history = id==='recent', waiting = id==='waiting';
-  if (!list.length) {
-    $(id).innerHTML = '<div class="empty">'+(waiting?'No jobs waiting · Submit ready jobs even when the machine is busy.':history?'No finished jobs':'No jobs running')+'</div>';
-    return;
-  }
-  const cols = [waiting?'Order':'ID', 'Job', 'Resource', 'Agent', waiting?'Since submit':'State',
-    waiting?'Reason':'Runtime / limit', history?'Exit':'Action'];
-  if(id==='running') cols.splice(4,0,'CPU use');
-  $(id).innerHTML = '<table><thead><tr>'+cols.map(k=>'<th>'+k+'</th>').join('')+'</tr></thead><tbody>'+
-    list.map(j=>`<tr><td>${waiting ? (j.rank ?? 'Hold') : '#'+j.id}</td><td>${waiting?'<small>#'+j.id+'</small> ':''}${esc(j.name)}</td><td>${esc(j.resource)}</td>
-      <td>${esc(j.agent)} <small>P${j.priority}</small></td>${id==='running'?cpuCell(j,usage):''}<td class="${esc(j.state.toLowerCase())}">${esc(waiting ? (j.age || j.state.toLowerCase()) : j.state.toLowerCase())}</td>
-      <td class="time">${waiting ? esc(j.reason || j.state.toLowerCase()) + ((j.next_run_at || j.begin_at) ? '<br><small>'+stamp(j.next_run_at || j.begin_at)+'</small>' : '') : esc(j.elapsed)+' / '+esc(j.limit)}</td>
-      <td>${history ? (j.exit_code ?? '—') : j.state==='COMPLETING'?'Stopping':`<button data-id="${j.id}">Cancel</button>`}</td></tr>`).join('')+'</tbody></table>';
-}
-
 let previous='', busy=false, updating=false;
 function render(data) {
-  const waiting = data.jobs.filter(j=>['PENDING','SCHEDULED','SUSPENDED'].includes(j.state))
-    .sort((a,b)=>(a.rank ?? Infinity)-(b.rank ?? Infinity));
-  const running = data.jobs.filter(j=>['RUNNING','COMPLETING'].includes(j.state));
-  $('nr').textContent = running.length; $('nw').textContent = waiting.length+' waiting';
+  const held = data.jobs.filter(j=>!j.rank && !isActive(j));
+  $('nh').textContent = held.length;
   $('lock').textContent = 'GPU lock · '+(data.holder || 'free');
   meters(data.usage);
-  table('running', running, data.usage); table('waiting', waiting); table('recent', data.recent);
+  schedule(data);
+  $('held').innerHTML = rows(held, j=>{ const at=j.next_run_at || j.begin_at; return esc(j.reason || j.state.toLowerCase())+(at?`<small>${stamp(at)}</small>`:''); }, true);
+  $('heldBox').hidden = !held.length;
+  finished('recent', data.recent);
   const key = JSON.stringify(data.priorities);
   if (key!==previous && !$('rules').contains(document.activeElement)) {
     $('rules').innerHTML = data.priorities.map(a=>`<label class="row"><span>${esc(a.name)}<br>
@@ -273,7 +420,7 @@ async function refresh() {
     if (updating) return;
     render(data);
     $('status').className='';
-    $('status').textContent='Connected · '+new Date().toLocaleTimeString();
+    $('status').textContent='Connected · '+new Date().toLocaleTimeString([],{hourCycle:'h23'});
     document.querySelectorAll('[data-id],select').forEach(el=>el.disabled=false);
     await archive(data.jobs);
   } catch {
@@ -297,7 +444,7 @@ async function change(path,body,message) {
 }
 document.addEventListener('click',e=>{
   const id=Number(e.target.dataset.id);
-  if(id && confirm('Cancel job #'+id+'?')) change('cancel',{id},'Cancellation requested for #'+id);
+  if(id && confirm('Cancel #'+id+' '+e.target.dataset.name+'?')) change('cancel',{id},'Cancellation requested for #'+id);
 });
 $('rules').onchange=e=>{
   const agent=e.target.dataset.name, level=Number(e.target.value);

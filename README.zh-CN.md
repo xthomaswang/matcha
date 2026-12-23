@@ -56,9 +56,9 @@ macct -A demo --limit 1
 ```
 
 <p align="center">
-  <img src="docs/menu.png" width="340" alt="模拟任务示例。CPU 空闲，紫色独占任务仍在等待 GPU 任务结束。">
+  <img src="docs/menu.png" width="340" alt="模拟任务示例。时间线上每个 agent 一行，三个任务在跑，灰色块是排队任务最晚的开始时间。">
 </p>
 
-左边是运行中的任务，右边是等待顺序。紫色独占任务需要同时拿到 CPU 和 GPU。鼠标移到 CPU 彩色条上，可以看到各任务的占用。
+竖线是现在。竖线右边的浅色部分是任务剩下的时限，灰色块是排队任务，按时限排在最晚的时间上，通常会更早开始。运行中的任务里，蓝色用 GPU，绿色用 CPU，紫色两个都用。鼠标移到色块上，可以看到是哪个任务。
 
 [使用指南（英文）](docs/guide.md) · [调度规则（英文）](docs/scheduling.md) · [设计说明（英文）](docs/design.md) · [MIT 许可证](LICENSE)

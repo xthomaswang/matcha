@@ -46,7 +46,7 @@ job history and hardware usage. The optional [menu bar app](docs/guide.md#menu-b
 shows what’s blocking each job. Hover over the CPU bar for per-job usage.
 
 <p align="center">
-  <img src="docs/menu.png" width="340" alt="An exclusive benchmark waiting for a GPU job while the CPU is available. Simulated data.">
+  <img src="docs/menu.png" width="340" alt="A timeline with a row per agent. Three jobs run now, and gray blocks show the latest time each queued job can start. Simulated data.">
 </p>
 
 [Setup and commands](docs/guide.md) · [Scheduling](docs/scheduling.md) · [Design notes](docs/design.md) · [MIT license](LICENSE)
