@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -110,6 +111,31 @@ def submit_id(env: dict[str, str], *args: str, cwd: Path | None = None) -> int:
     return int(m.group(1))
 
 
+def wait_until(condition: Callable[[], object], what: str, timeout: float = 15.0) -> None:
+    """Wait for something another process does. A fixed sleep instead fails when the machine is busy."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, f"not within {timeout}s: {what}"
+        time.sleep(0.05)
+
+
+def written(path: Path) -> str:
+    """The file's text, empty while it does not exist yet."""
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return ""
+
+
+def wait_unlocked(env: dict[str, str]) -> None:
+    wait_until(lambda: not Path(env["GPU_LOCK"]).exists(), "the GPU lock is released")
+
+
+def wait_for_file(path: Path) -> str:
+    """Code for a job that runs until the test creates `path`."""
+    return f"import os, sys, time\nwhile not os.path.exists({str(path)!r}): time.sleep(0.05)\n"
+
+
 def wait_job(env: dict[str, str], jid: int, states: set[str], timeout: float = 15.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -161,9 +187,9 @@ def test_cli_validation_and_help(env: dict[str, str], tmp_path: Path) -> None:
 
 def test_run_streams_exit_code_and_fast_wakeup(env: dict[str, str]) -> None:
     p1 = popen_matcha(env, "mrun", "-G", "-t", "1m", "-A", "agent_a", "--", sys.executable, "-c", "import time; time.sleep(0.8)")
-    time.sleep(0.3)
-    lock_txt = Path(env["GPU_LOCK"]).read_text()
-    assert lock_txt.startswith("holder: agent_a\n") and "job_id:" in lock_txt
+    lock = Path(env["GPU_LOCK"])
+    wait_until(lambda: "job_id:" in written(lock), "the first job has the GPU lock")
+    assert written(lock).startswith("holder: agent_a\n")
 
     t0 = time.monotonic()
     p2 = run_matcha(env, "mrun", "-G", "-t", "1m", "-A", "worker_main", "--", sys.executable, "-c", "import sys; print('hello'); sys.exit(7)")
@@ -172,7 +198,7 @@ def test_run_streams_exit_code_and_fast_wakeup(env: dict[str, str]) -> None:
     assert "hello" in p2.stdout
     assert dt_wait < 5.0  # daemon wakes immediately, not 30s polling
     assert p1.wait(timeout=5) == 0
-    assert not Path(env["GPU_LOCK"]).exists()
+    wait_unlocked(env)
 
 
 def test_hard_walltime_kills_process_group(env: dict[str, str], tmp_path: Path) -> None:
@@ -186,9 +212,8 @@ def test_hard_walltime_kills_process_group(env: dict[str, str], tmp_path: Path) 
     res = run_matcha(env, "mrun", "-G", "-t", "2s", "--grace", "1", "-J", "walltime-test", "--", sys.executable, "-c", script, timeout=15)
     assert res.returncode == 124
     gc_pid = int(pid_file.read_text().strip())
-    time.sleep(0.2)
-    assert not _pid_alive(gc_pid)
-    assert not Path(env["GPU_LOCK"]).exists()
+    wait_until(lambda: not _pid_alive(gc_pid), "the job's own child is killed")
+    wait_unlocked(env)
     acct = json.loads(run_matcha(env, "macct", "-s", "TIMEOUT", "--json").stdout)
     assert any(j["name"] == "walltime-test" and j["state"] == "TIMEOUT" for j in acct)
 
@@ -203,10 +228,7 @@ def test_cancel_and_client_sigkill_kill_entire_pgid(env: dict[str, str], tmp_pat
         "time.sleep(60)"
     )
     jid = submit_id(env, "-G", "-t", "5m", "-J", "cancel-pg", "--", sys.executable, "-c", script1)
-    deadline = time.monotonic() + 5
-    while not gc1.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert gc1.exists()
+    wait_until(lambda: written(gc1), "the first job started its child")
     pid1 = int(gc1.read_text())
     assert Path(env["GPU_LOCK"]).exists()
 
@@ -224,17 +246,12 @@ def test_cancel_and_client_sigkill_kill_entire_pgid(env: dict[str, str], tmp_pat
         "time.sleep(60)"
     )
     p = popen_matcha(env, "mrun", "-G", "-t", "5m", "-J", "sigkill-client", "--", sys.executable, "-c", script2)
-    deadline = time.monotonic() + 5
-    while not gc2.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
+    wait_until(lambda: written(gc2), "the second job started its child")
     pid2 = int(gc2.read_text())
     p.kill()
     p.wait()
-    deadline = time.monotonic() + 5
-    while _pid_alive(pid2) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not _pid_alive(pid2)
-    assert not Path(env["GPU_LOCK"]).exists()
+    wait_until(lambda: not _pid_alive(pid2), "the second job's child is killed")
+    wait_unlocked(env)
 
 
 def test_submit_logs_and_acct(env: dict[str, str], tmp_path: Path) -> None:
@@ -280,18 +297,13 @@ def test_submitter_environment_stays_in_a_private_file(env: dict[str, str], tmp_
 
 def test_priority_and_preemption(env: dict[str, str], tmp_path: Path) -> None:
     # 1. the owner's p0 job SIGSTOPs a running p3 job, which resumes when it ends
-    marker = tmp_path / "resumed.txt"
-    p3_script = (
-        "import time; time.sleep(1.5); "
-        f"open({str(marker)!r}, 'w').write('done')"
-    )
+    marker, gate = tmp_path / "resumed.txt", tmp_path / "owner-done"
+    p3_script = wait_for_file(gate) + f"open({str(marker)!r}, 'w').write('done')"
     jid = submit_id(env, "-G", "-t", "1m", "-J", "p3-work", "-A", "worker_main", "--", sys.executable, "-c", p3_script)
     wait_job(env, jid, {"RUNNING"})
     assert Path(env["GPU_LOCK"]).exists()
 
-    gate = tmp_path / "owner-done"
-    owner_script = f"import os, time\nwhile not os.path.exists({str(gate)!r}): time.sleep(0.05)"
-    owner = submit_id(env, "-G", "-t", "1m", "-J", "owner", "--", sys.executable, "-c", owner_script)  # no -A: the owner
+    owner = submit_id(env, "-G", "-t", "1m", "-J", "owner", "--", sys.executable, "-c", wait_for_file(gate))  # no -A: the owner
     wait_job(env, jid, {"SUSPENDED"})
     assert wait_job(env, owner, {"RUNNING"})["priority"] == 0
     gate.write_text("x")
@@ -309,12 +321,11 @@ def test_priority_and_preemption(env: dict[str, str], tmp_path: Path) -> None:
         "import signal, sys, time; "
         "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
         f"open({str(flag)!r}, 'a').write('run\\n'); "
-        "time.sleep(1.2); "
+        f"open({str(flag)!r}).read().count('run') > 1 or time.sleep(50); "  # the first run lasts until it is preempted
         f"open({str(flag)!r}, 'a').write('end\\n')"
     )
     rq_id = submit_id(env, "-G", "-t", "1m", "--requeue", "-J", "requeue-p3", "-A", "worker_main", "--", sys.executable, "-c", rq_script)
-    wait_job(env, rq_id, {"RUNNING"})
-    time.sleep(0.2)
+    wait_until(lambda: written(flag), "the p3 job is running")
 
     p1_id = submit_id(env, "-G", "-t", "1m", "-J", "p1-urgent", "-A", "urgent_main", "--", sys.executable, "-c", "import time; time.sleep(0.3)")
     wait_job(env, p1_id, {"COMPLETED"})
@@ -327,7 +338,7 @@ def test_daemon_restart_keeps_a_running_submit_job(tmp_path: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="matchar-", dir="/tmp") as sdir:
         e = sandbox_env(tmp_path, sdir)
         go = tmp_path / "go"
-        wait = f"import os, sys, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.05)\n"
+        wait = wait_for_file(go)
         proc = _start_daemon(e)
         try:
             jid = submit_id(e, "-G", "-t", "1m", "-J", "survivor", "--", sys.executable, "-c", wait + "print('survived')")
@@ -352,18 +363,21 @@ def test_daemon_restart_keeps_a_running_submit_job(tmp_path: Path) -> None:
             proc.wait(timeout=5)
 
 
-def test_dependencies_and_lock_ownership(env: dict[str, str]) -> None:
+def test_dependencies_and_lock_ownership(env: dict[str, str], tmp_path: Path) -> None:
     # Parents still run when their children are submitted, so the children first wait with reason Dependency.
+    go_ok, go_fail = tmp_path / "go-ok", tmp_path / "go-fail"
     # 1. afterok starts the child once the parent succeeded
-    p = submit_id(env, "-c", "-t", "30s", "-J", "parent-ok", "--", sys.executable, "-c", "import time; time.sleep(0.5)")
+    p = submit_id(env, "-c", "-t", "30s", "-J", "parent-ok", "--", sys.executable, "-c", wait_for_file(go_ok))
     c_ok = submit_id(env, "-c", "-t", "30s", "-d", f"afterok:{p}", "-J", "child-ok", "--", sys.executable, "-c", "print('child')")
+    go_ok.touch()
     wait_job(env, c_ok, {"COMPLETED"})
 
     # 2. afterok cancels the child when the parent fails; afterany starts it anyway
-    fail = "import sys, time; time.sleep(0.5); sys.exit(1)"
+    fail = wait_for_file(go_fail) + "sys.exit(1)"
     pf = submit_id(env, "-c", "-t", "30s", "-J", "parent-fail", "--", sys.executable, "-c", fail)
     c_cancel = submit_id(env, "-c", "-t", "30s", "-d", f"afterok:{pf}", "-J", "child-cancel", "--", sys.executable, "-c", "print('never')")
     c_any = submit_id(env, "-c", "-t", "30s", "-d", f"afterany:{pf}", "-J", "child-any", "--", sys.executable, "-c", "print('any')")
+    go_fail.touch()
     res = wait_job(env, c_cancel, {"CANCELLED"})
     assert res["state_reason"] == "DependencyNeverSatisfied"
     wait_job(env, c_any, {"COMPLETED"})
@@ -417,14 +431,13 @@ def test_python39_compatibility(tmp_path: Path) -> None:
 
 def test_normal_exit_keeps_booking_until_background_process_finishes(env: dict[str, str], tmp_path: Path) -> None:
     marker = tmp_path / "release"
-    child = f"import time,os\nwhile not os.path.exists({str(marker)!r}): time.sleep(.05)"
+    child = wait_for_file(marker)
     parent = f"import subprocess,sys; subprocess.Popen([sys.executable, '-c', {child!r}]); sys.exit(7)"
     jid = submit_id(env, "-A", "job-a", "-G", "-t", "20s", "--", sys.executable, "-c", parent)
     try:
-        deadline = time.monotonic() + 5
-        while not (tmp_path / "logs" / f"job-{jid}.exit").exists() and time.monotonic() < deadline:
-            time.sleep(.05)
-        assert (tmp_path / "logs" / f"job-{jid}.exit").read_text().strip() == "7"
+        exit_file = tmp_path / "logs" / f"job-{jid}.exit"
+        wait_until(lambda: written(exit_file).strip(), "the job's main process ended")
+        assert written(exit_file).strip() == "7"
         second = submit_id(env, "-A", "job-b", "-G", "-t", "10s", "--", "true")
         assert wait_job(env, second, {"PENDING", "COMPLETED"})["state"] == "PENDING"
         assert "holder: job-a" in Path(env["GPU_LOCK"]).read_text()
@@ -437,8 +450,7 @@ def test_normal_exit_keeps_booking_until_background_process_finishes(env: dict[s
 
 def test_submit_immediately_streams_result_after_higher_priority_job(env: dict[str, str], tmp_path: Path) -> None:
     gate = tmp_path / "finish"
-    cmd = f"import os,time\nwhile not os.path.exists({str(gate)!r}): time.sleep(.05)"
-    blocker = submit_id(env, "-G", "-t", "15s", "-A", "first", "--", sys.executable, "-c", cmd)
+    blocker = submit_id(env, "-G", "-t", "15s", "-A", "first", "--", sys.executable, "-c", wait_for_file(gate))
     normal = popen_matcha(env, "mrun", "-G", "-t", "10s", "-A", "normal", "--", sys.executable, "-c",
                           "import sys; print('output'); sys.exit(4)")
     try:
