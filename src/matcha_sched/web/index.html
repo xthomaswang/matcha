@@ -183,7 +183,7 @@ function meters(u) {
       <small>${u ? hint : 'Waiting for sample'}</small></article>`;
   }).join('');
   $('memory').textContent = u?.memory_free_pct == null ? '' : 'Memory free · '+u.memory_free_pct+'%';
-  $('top').textContent = u?.top.length ? 'Top CPU · '+u.top.slice(0,3).map(p=>p.name+' '+p.cores).join('   ·   ') : '';
+  $('top').textContent = u?.top.length ? 'CPU outside jobs · '+u.top.slice(0,3).map(p=>p.name+' '+p.cores).join('   ·   ') : '';
 }
 
 const stamp = ts => ts == null ? '—' : new Date(ts*1000).toLocaleString([],{

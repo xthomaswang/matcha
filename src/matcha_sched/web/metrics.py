@@ -14,7 +14,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 
 def run(cmd: list[str]) -> str:
@@ -280,36 +280,98 @@ def sample_power() -> dict[str, Any]:
         return dict(NO_POWER)
 
 
+class Process(NamedTuple):
+    parent: int
+    app: str  # the program at the top of its process tree, below launchd
+    groups: tuple[int, ...]  # its process group, those of its ancestors, then the ones it has left
+    seconds: float  # CPU time used, with that of its children that have ended
+
+
+_rusage = None
+
+
+def _cpu_seconds(pid: int) -> float | None:
+    """CPU time of a process and its ended children, or None: it has ended or belongs to another user."""
+    global _rusage
+    if _rusage is None:
+        lib = _lib("/usr/lib/libSystem.B.dylib", {"proc_pid_rusage": (ctypes.c_int, [ctypes.c_int, ctypes.c_int, _V]),
+                                                  "mach_timebase_info": (ctypes.c_int, [_V])})
+        base = (_U32 * 2)()
+        lib.mach_timebase_info(base)
+        _rusage = lib.proc_pid_rusage, base[0] / base[1] / 1e9
+    call, tick = _rusage
+    info = (ctypes.c_uint64 * 18)()  # rusage_info_v1: own user and system time at 2 and 3, the children's at 12 and 13
+    return None if call(pid, 1, info) else (info[2] + info[3] + info[12] + info[13]) * tick
+
+
+def _seconds(clock: str) -> float:
+    days, _, clock = clock.rpartition("-")
+    total = 0.0
+    for part in clock.split(":"):
+        total = total * 60 + float(part)
+    return total + 86400 * int(days or 0)
+
+
+def parse_ps(text: str, before: dict[int, Process]) -> dict[int, Process]:
+    """The processes in `ps -Ao pid=,ppid=,pgid=,time=,comm=`; `before` is the previous reading."""
+    rows = {int(f[0]): f for f in (line.split(None, 4) for line in text.splitlines()) if len(f) == 5}
+    alive = {int(f[2]) for f in rows.values()}
+    found: dict[int, Process] = {}
+
+    def add(pid: int) -> Process:
+        if pid not in found:
+            _, parent, group, clock, command = rows[pid]
+            above = add(int(parent)) if int(parent) > 1 and int(parent) in rows else None
+            left = [g for g in before[pid].groups if g in alive] if pid in before else []
+            used = _cpu_seconds(pid)
+            found[pid] = Process(int(parent), above.app if above else Path(command).name,
+                                 tuple(dict.fromkeys([int(group), *(above.groups if above else ()), *left])),
+                                 _seconds(clock) if used is None else used)
+        return found[pid]
+
+    for pid in rows:
+        add(pid)
+    return found
+
+
+def cpu_use(before: dict[int, Process], now: dict[int, Process], secs: float) -> list[tuple[str, tuple[int, ...], float]]:
+    """Cores in use between two readings, by program and process groups."""
+    used = {pid: p.seconds - (before[pid].seconds if pid in before else 0) for pid, p in now.items()}
+    for pid, p in before.items():
+        if pid not in now:  # ended: its whole time moved to the parent, which must not count the part from before again
+            heir = p.parent
+            while heir not in now and heir in before:
+                heir = before[heir].parent
+            if heir > 1 and heir in now:
+                used[heir] -= p.seconds
+    total: dict[tuple[str, tuple[int, ...]], float] = {}
+    for pid, s in used.items():
+        if s > 0:
+            key = now[pid].app, now[pid].groups
+            total[key] = total.get(key, 0) + s / secs
+    return [(*key, cores) for key, cores in total.items()]
+
+
+_processes: tuple[float, dict[int, Process]] | None = None
+
+
+def sample_processes() -> tuple[list[tuple[str, tuple[int, ...], float]] | None, dict[int, Process]]:
+    """CPU use since the last call (None on the first) and the processes that run now."""
+    global _processes
+    at, before = _processes or (0, {})
+    text, clock = run(["ps", "-Ao", "pid=,ppid=,pgid=,time=,comm="]), time.monotonic()
+    now = parse_ps(text, before)
+    _processes = (clock, now) if now else None
+    return cpu_use(before, now, clock - at) if before and now else None, now
+
+
 ANE_CLIENT = re.compile(r'"IOUserClientCreator" = "pid (\d+), ([^"]+)"')
 
 
-def sample_ane_clients() -> list[dict[str, Any]]:
-    """The process group links a Neural Engine client to a job in the current queue."""
+def sample_ane_clients(processes: dict[int, Process]) -> list[dict[str, Any]]:
+    """The process groups link a Neural Engine client to a job in the current queue."""
     found = {int(p): n for p, n in ANE_CLIENT.findall(run(["ioreg", "-r", "-c", "H1xANELoadBalancerDirectPathClient", "-w", "0"]))}
-    if not found:
-        return []
-    groups = {int(p): int(g) for p, g in re.findall(r"(\d+)\s+(\d+)", run(["ps", "-o", "pid=,pgid=", "-p", ",".join(map(str, found))]))}
-    return [{"name": Path(found[p]).name, "group": groups.get(p)} for p in sorted(found)]
-
-
-def parse_ps(text: str) -> tuple[list[dict[str, Any]], dict[int, float]]:
-    """Sum ps %CPU over every member of each process group. One busy core is 100%."""
-    top = []
-    groups: dict[int, float] = {}
-    for line in text.splitlines():
-        fields = line.split(None, 2)
-        if len(fields) != 3 or not fields[0].isdigit():
-            continue
-        try:
-            group, pct = int(fields[0]), float(fields[1])
-        except ValueError:
-            continue
-        if group <= 0 or not math.isfinite(pct) or pct < 0:
-            continue
-        groups[group] = groups.get(group, 0) + pct
-        if pct >= 5 and len(top) < 5:
-            top.append({"cores": round(pct / 100, 2), "name": Path(fields[2]).name})
-    return top, {g: round(total / 100, 3) for g, total in groups.items()}
+    return [{"name": Path(found[p]).name, "groups": processes[p].groups if p in processes else ()} for p in sorted(found)]
 
 
 def sample() -> dict[str, Any]:
@@ -319,13 +381,12 @@ def sample() -> dict[str, Any]:
     parts = [v for k, v in power.items() if k != "system" and v is not None]
     total = power["system"] if power["system"] is not None else (round(sum(parts), 2) if parts else None)
     mem = re.search(r"free percentage: (\d+)%", run(["memory_pressure"]))
-    top, groups = parse_ps(run(["ps", "-Ao", "pgid=,pcpu=,comm=", "-r"]))
+    use, processes = sample_processes()
     return {
         "at": time.time(), "cpu": sample_cpu(), "gpu": gpu, "gpu_gb": gb,
         "memory_free_pct": int(mem.group(1)) if mem else None,
         "power_w": power, "total_w": total, "ane_gbs": traffic,
-        "top": top, "groups": groups,
-        "ane_clients": sample_ane_clients(),
+        "use": use, "ane_clients": sample_ane_clients(processes),
     }
 
 
@@ -341,7 +402,7 @@ def collect(stop: threading.Event, log_dir: Path | None) -> None:
             _history.append(row)
             if log_dir:
                 path = log_dir / f"usage-{dt.date.today()}.jsonl"
-                counters = {k: v for k, v in row.items() if k not in ("top", "ane_clients", "groups")}
+                counters = {k: v for k, v in row.items() if k not in ("use", "ane_clients")}
                 with path.open("a", encoding="utf-8") as f:
                     print(json.dumps(counters), file=f)
         except Exception:
@@ -360,17 +421,30 @@ def snapshot(jobs: list[dict[str, Any]]) -> dict[str, Any] | None:
         return round(sum(values) / len(values), 1) if values else None
 
     groups = {j["pgid"]: j for j in jobs if j.get("pgid")}
+
+    def job_of(process_groups: tuple[int, ...]) -> dict[str, Any]:
+        return next((groups[g] for g in process_groups if g in groups), {})  # the nearest one
+
     last = rows[-1].copy()
-    readings = last.pop("groups")
-    cores = {j["id"]: readings[g] for g, j in groups.items() if g in readings
-             and j["state"] in ("RUNNING", "COMPLETING") and (j.get("started_at") or 0) <= last["at"]}
+    use = last.pop("use")
+    cores = {} if use is None else {
+        j["id"]: 0.0 for j in groups.values()
+        if j["state"] in ("RUNNING", "COMPLETING") and (j.get("started_at") or 0) <= last["at"]}
+    apps: dict[str, float] = {}  # what runs outside the jobs, each program with everything it started
+    for app, process_groups, c in use or ():
+        job = job_of(process_groups).get("id")
+        if job is None:
+            apps[app] = apps.get(app, 0) + c
+        elif job in cores:
+            cores[job] = round(cores[job] + c, 3)
+    top = [{"name": a, "cores": round(c, 2)} for a, c in sorted(apps.items(), key=lambda x: -x[1])[:5]]
     clients = []
     for c in last["ane_clients"]:
-        job = groups.get(c["group"], {})
+        job = job_of(c["groups"])
         clients.append({"name": c["name"], "job": job.get("id"), "job_name": job.get("name")})
     watts = last["power_w"]["ane"] is not None
     return {
-        **last, "job_cores": cores, "cores": os.cpu_count(), "cpu_1m": mean("cpu"), "gpu_1m": mean("gpu"),
+        **last, "job_cores": cores, "top": top, "cores": os.cpu_count(), "cpu_1m": mean("cpu"), "gpu_1m": mean("gpu"),
         "ane_clients": clients,
         "hist": [[r["cpu"], r["gpu"], r["power_w"]["ane"] if watts else r["ane_gbs"], r["total_w"], r["memory_free_pct"]]
                  for r in rows],

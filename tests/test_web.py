@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -106,7 +107,7 @@ def test_recording_requires_an_explicit_directory(monkeypatch: pytest.MonkeyPatc
 
     def once():
         stop.set()
-        return {"cpu": 10, "top": [{"name": "omit"}], "ane_clients": [{"name": "omit"}]}
+        return {"cpu": 10, "use": [("omit", (1,), 1)], "ane_clients": [{"name": "omit"}]}
 
     monkeypatch.setattr(metrics, "_history", [])
     monkeypatch.setattr(metrics, "sample", once)
@@ -136,18 +137,50 @@ def test_schedule_preserves_daemon_order_and_distinguishes_blockers_from_holds()
     assert rows[-1]["reason"] == "Waiting for GPU + CPU · #1, #2"
 
 
-def test_cpu_totals_use_all_processes_and_hide_unrelated_groups(monkeypatch: pytest.MonkeyPatch):
-    top, groups = metrics.parse_ps("781 120.5 /bin/worker\n722 80 /bin/test runner\n781 4.5 child\n998 3 other")
-    assert groups == {781: 1.25, 722: 0.8, 998: 0.03}
-    assert len(top) == 2
-    sample = {"at": time.time(), "groups": groups, "ane_clients": [], "cpu": 10, "gpu": 0,
-              "power_w": {"ane": None}, "ane_gbs": None, "total_w": 0, "memory_free_pct": 40}
-    monkeypatch.setattr(metrics, "_history", [sample])
-    jobs = [{"id": 1, "pgid": 781, "state": "RUNNING"}, {"id": 2, "pgid": 722, "state": "RUNNING"},
-            {"id": 3, "pgid": 998, "state": "SUSPENDED"}, {"id": 4, "pgid": 556, "state": "RUNNING"}]
+def test_a_job_is_credited_with_children_that_left_its_process_group_and_ended(monkeypatch: pytest.MonkeyPatch):
+    """Test runners and xcodebuild start workers in groups of their own, and most of them end between two samples."""
+    monkeypatch.setattr(metrics, "sample_power", lambda: dict(metrics.NO_POWER))
+    burn = "import time\nwhile time.process_time() < .5: pass"
+    job = subprocess.Popen(
+        [sys.executable, "-c", f"import subprocess, sys\nfor _ in sys.stdin: subprocess.run([sys.executable, '-c', {burn!r}], "
+                               "start_new_session=True); print('done', flush=True)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        job.stdin.write("go\n"), job.stdin.flush(), job.stdout.readline()
+        before = metrics.sample()
+        job.stdin.write("go\n"), job.stdin.flush(), job.stdout.readline()
+        after = metrics.sample()
+        monkeypatch.setattr(metrics, "_history", [before, after])
+        cores = metrics.snapshot([{"id": 1, "pgid": job.pid, "state": "RUNNING"}])["job_cores"][1]
+        assert cores * (after["at"] - before["at"]) == pytest.approx(.5, abs=.15)  # the second child only
+    finally:
+        job.kill(), job.wait(), job.stdin.close(), job.stdout.close()
+
+
+def test_cpu_use_follows_the_process_tree(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(metrics, "_cpu_seconds", lambda pid: None)  # take the times below
+
+    def read(*rows, before):
+        return metrics.parse_ps("\n".join(rows), before)
+
+    daemon = "50 1 50 0:09.00 /usr/bin/matchad"
+    old = read(daemon, "781 50 781 0:10.00 /bin/pytest run", "782 781 782 0:40.00 worker", "783 781 781 0:05.00 helper", "784 783 784 0:07.00 server",
+               "60 1 60 100:00.00 /Applications/Some App", "61 60 60 0:01.00 child", "70 1 70 1-00:00:01.00 idle", before={})
+    # 782 and 783 ended, so their 41 s and 5 s are in 781 now; 784 went to launchd; 785 is new
+    now = read(daemon, "781 50 781 0:56.50 /bin/pytest run", "784 1 784 0:08.00 server", "785 781 785 0:02.00 worker",
+               "60 1 60 100:01.00 /Applications/Some App", "61 60 60 0:03.00 child", "70 1 70 1-00:00:01.00 idle", before=old)
+    assert now[784].groups == (784, 781, 50) and now[70].seconds == 86401
+    use = metrics.cpu_use(old, now, 2)
+    monkeypatch.setattr(metrics, "_history", [{
+        "at": time.time(), "use": use, "ane_clients": [{"name": "server", "groups": now[784].groups}], "cpu": 10, "gpu": 0,
+        "power_w": {"ane": None}, "ane_gbs": None, "total_w": 0, "memory_free_pct": 40}])
+    jobs = [{"id": 1, "name": "tests", "pgid": 781, "state": "RUNNING"}, {"id": 2, "pgid": 60, "state": "SUSPENDED"},
+            {"id": 3, "pgid": 556, "state": "RUNNING"}, {"id": 4, "pgid": 50, "state": "RUNNING"}]  # 4: only the nearest job counts
     data = metrics.snapshot(jobs)
-    assert data["job_cores"] == {1: 1.25, 2: 0.8} and "groups" not in data
-    assert metrics.snapshot(jobs) == data
+    assert data["job_cores"] == {1: 2.25, 3: 0, 4: 0} and data["top"] == [] and "use" not in data
+    assert data["ane_clients"] == [{"name": "server", "job": 1, "job_name": "tests"}]
+    assert metrics.snapshot([])["top"] == [
+        {"name": "matchad", "cores": 1.75}, {"name": "Some App", "cores": 1.5}, {"name": "server", "cores": .5}]
 
 
 def test_day_and_history_pages_hide_command_arguments(dashboard, monkeypatch: pytest.MonkeyPatch):

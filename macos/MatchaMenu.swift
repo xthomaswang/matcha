@@ -312,7 +312,7 @@ struct UsageCard: View {
                       detail: powerDetail(u))
             }
             if let top = u.top, !top.isEmpty {
-                Text("busiest (cores): " + top.prefix(3).map { String(format: "%@ %.1f", $0.name, $0.cores) }.joined(separator: " · "))
+                Text("outside jobs (cores): " + top.prefix(3).map { String(format: "%@ %.1f", $0.name, $0.cores) }.joined(separator: " · "))
                     .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             }
         }

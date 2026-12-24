@@ -80,10 +80,13 @@ to check its connection without adding a menu bar item.
 
 ## Hardware readings
 
-Both views share samples taken every five seconds. Per-job CPU estimates sum
-`ps` readings for the job’s process group. One core means one fully busy core.
-Detached processes and separate servers are outside that group. Short jobs can
-finish between samples. Segment widths scale down if estimates exceed host usage.
+Both views share samples taken every five seconds. A job’s CPU use is
+the CPU time of its processes and everything they started, including children in
+process groups of their own and children that ended between samples. One core means
+one fully busy core. Work a job asks a system service to do does not count: macOS
+starts an iOS simulator from `launchd`, so it shows outside the jobs, as `launchd_sim`.
+Short jobs can finish between samples. Segment widths scale down if estimates exceed
+host usage.
 
 Available GPU, Neural Engine, memory and power readings depend on the Mac and
 macOS version. The Neural Engine graph uses memory traffic when watts are unavailable.
