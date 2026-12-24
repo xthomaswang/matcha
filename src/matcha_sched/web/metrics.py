@@ -352,17 +352,38 @@ def cpu_use(before: dict[int, Process], now: dict[int, Process], secs: float) ->
     return [(*key, cores) for key, cores in total.items()]
 
 
+def credit_simulators(now: dict[int, Process]) -> None:
+    """Count an iOS simulator for the job with a command that names its device: macOS starts it from launchd, and the
+    process tree does not lead to that job. Once found, `parse_ps` keeps the link while the job lives."""
+    booted = {pid: p.groups[0] for pid, p in now.items() if p.parent == 1 and p.app == "launchd_sim"}
+    if not booted:
+        return
+    commands = {int(pid): text for pid, text in re.findall(r"^ *(\d+) (.+)$", run(["ps", "-Ao", "pid=,command="]), re.M)}
+    for sim, group in booted.items():
+        device = re.search(r"/Devices/([0-9A-F-]{36})/", commands.get(sim, ""))
+        if device:
+            inside = [pid for pid, p in now.items() if group in p.groups]
+            asked = [g for pid, text in commands.items() if device[1] in text and pid in now and pid not in inside
+                     for g in now[pid].groups]
+            for pid in inside:
+                now[pid] = now[pid]._replace(groups=tuple(dict.fromkeys([*now[pid].groups, *asked])))
+
+
 _processes: tuple[float, dict[int, Process]] | None = None
 
 
 def sample_processes() -> tuple[list[tuple[str, tuple[int, ...], float]] | None, dict[int, Process]]:
-    """CPU use since the last call (None on the first) and the processes that run now."""
+    """CPU use since the last reading and the processes that run now. The use is None on the first and on a failed
+    reading; the one after a failed reading covers both intervals."""
     global _processes
     at, before = _processes or (0, {})
     text, clock = run(["ps", "-Ao", "pid=,ppid=,pgid=,time=,comm="]), time.monotonic()
     now = parse_ps(text, before)
-    _processes = (clock, now) if now else None
-    return cpu_use(before, now, clock - at) if before and now else None, now
+    if not now:
+        return None, now
+    credit_simulators(now)
+    _processes = clock, now
+    return cpu_use(before, now, clock - at) if before else None, now
 
 
 ANE_CLIENT = re.compile(r'"IOUserClientCreator" = "pid (\d+), ([^"]+)"')
@@ -426,7 +447,8 @@ def snapshot(jobs: list[dict[str, Any]]) -> dict[str, Any] | None:
         return next((groups[g] for g in process_groups if g in groups), {})  # the nearest one
 
     last = rows[-1].copy()
-    use = last.pop("use")
+    last.pop("use")
+    use = next((r["use"] for r in reversed(rows) if r["use"] is not None and now - r["at"] <= 3 * INTERVAL), None)
     cores = {} if use is None else {
         j["id"]: 0.0 for j in groups.values()
         if j["state"] in ("RUNNING", "COMPLETING") and (j.get("started_at") or 0) <= last["at"]}

@@ -8,6 +8,7 @@ import threading
 import time
 from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -181,6 +182,56 @@ def test_cpu_use_follows_the_process_tree(monkeypatch: pytest.MonkeyPatch):
     assert data["ane_clients"] == [{"name": "server", "job": 1, "job_name": "tests"}]
     assert metrics.snapshot([])["top"] == [
         {"name": "matchad", "cores": 1.75}, {"name": "Some App", "cores": 1.5}, {"name": "server", "cores": .5}]
+
+
+def test_a_failed_process_reading_keeps_the_last_one_and_the_next_covers_the_gap(monkeypatch: pytest.MonkeyPatch):
+    """`ps` can time out on a very busy machine: the jobs' CPU use must not turn into nobody's."""
+    texts, clock = iter(["7 1 7 0:01.00 job", "", "7 1 7 0:11.00 job"]), iter([0, 5, 10])
+    monkeypatch.setattr(metrics, "_cpu_seconds", lambda pid: None)
+    monkeypatch.setattr(metrics, "_processes", None)
+    monkeypatch.setattr(metrics, "run", lambda cmd: next(texts))
+    monkeypatch.setattr(metrics, "time", SimpleNamespace(monotonic=lambda: next(clock), time=time.time))
+    use = [("job", (7,), 1.0)]
+    assert [metrics.sample_processes()[0] for _ in range(3)] == [None, None, use]
+    row = {"at": time.time() - 5, "use": use, "ane_clients": [], "cpu": 10, "gpu": 0, "power_w": {"ane": None},
+           "ane_gbs": None, "total_w": 0, "memory_free_pct": 40}
+    monkeypatch.setattr(metrics, "_history", [row, {**row, "at": time.time(), "use": None}])
+    job = {"id": 1, "pgid": 7, "state": "RUNNING"}
+    assert metrics.snapshot([job])["job_cores"] == {1: 1.0}
+    row["at"] -= 60  # too old to stand for now
+    assert metrics.snapshot([job])["job_cores"] == {}
+
+
+def test_a_simulator_counts_for_the_job_that_names_its_device(monkeypatch: pytest.MonkeyPatch):
+    """macOS starts it from launchd, so the process tree does not lead to the job."""
+    ours, other = "A66AB707-1B09-4102-8429-C13BEA494C31", "8FA39271-EF02-4DA7-AA88-C4633222E6C3"
+    boot = "launchd_sim /Users/me/Library/Developer/CoreSimulator/Devices/{}/data/var/run/launchd_bootstrap.plist"
+    commands = {7: "/bin/sh test.sh", 8: f"xcodebuild test -destination id={ours}", 20: boot.format(ours), 21: "SpringBoard " + ours,
+                30: boot.format(other), 31: "SpringBoard"}
+
+    def reading(seconds, *pids):
+        rows = {7: "7 50 7 {} sh", 8: "8 7 8 {} xcodebuild", 20: "20 1 20 {} launchd_sim", 21: "21 20 21 {} /x/SpringBoard",
+                30: "30 1 30 {} launchd_sim", 31: "31 30 31 {} /x/SpringBoard"}
+        used = {p: seconds + (2 if p == 7 and 8 not in pids else 0) for p in pids}  # 7 has the time of 8 once that ended
+        texts = {"comm=": "\n".join(rows[p].format(f"0:{used[p]:05.2f}") for p in pids),
+                 "command=": "\n".join(f"{p} {commands[p]}" for p in pids)}
+        monkeypatch.setattr(metrics, "run", lambda cmd: next(t for column, t in texts.items() if cmd[-1].endswith(column)))
+        use = metrics.sample_processes()[0]
+        monkeypatch.setattr(metrics, "_history", [{
+            "at": time.time(), "use": use, "ane_clients": [], "cpu": 10, "gpu": 0, "power_w": {"ane": None}, "ane_gbs": None,
+            "total_w": 0, "memory_free_pct": 40}])
+        data = metrics.snapshot([{"id": 1, "pgid": 7, "state": "RUNNING"}])
+        return data["job_cores"], data["top"]
+
+    clock = iter([0, 1, 2, 3])
+    monkeypatch.setattr(metrics, "_cpu_seconds", lambda pid: None)
+    monkeypatch.setattr(metrics, "_processes", None)
+    monkeypatch.setattr(metrics, "time", SimpleNamespace(monotonic=lambda: next(clock), time=time.time))
+    reading(1, 7, 8, 20, 21, 30, 31)
+    outside = [{"name": "launchd_sim", "cores": 2.0}]  # the other device: no job names it
+    assert reading(2, 7, 8, 20, 21, 30, 31) == ({1: 4.0}, outside)
+    assert reading(3, 7, 20, 21, 30, 31) == ({1: 3.0}, outside)  # still the job's after the command that named it ended
+    assert reading(4, 20, 21, 30, 31)[1] == [{"name": "launchd_sim", "cores": 4.0}]  # the job is over
 
 
 def test_day_and_history_pages_hide_command_arguments(dashboard, monkeypatch: pytest.MonkeyPatch):

@@ -155,8 +155,9 @@ struct Spark: View {  // values 0...top as a line, oldest left
     }
 }
 
-/// End positions use fractions of total CPU capacity. ps and host ticks have different
-/// averaging windows, so fit the slices inside the actual busy portion of the meter.
+/// The CPU meter: each running job, then the busiest programs outside the jobs, then everything else and the idle part.
+/// `end` is a fraction of the whole machine. The readings of processes and of the machine are taken at slightly
+/// different moments, so fit the slices inside the busy part.
 struct CPUSlice {
     let end: CGFloat
     let color: Color
@@ -166,26 +167,26 @@ struct CPUSlice {
         guard let cpu = usage.cpu, let cores = usage.cores, cores > 0 else { return [] }
         let capacity = Double(cores)
         let busy = min(max(cpu / 100, 0), 1) * capacity
-        let samples = jobs.filter(\.active).sorted { $0.id < $1.id }.compactMap { job -> (Job, Double)? in
-            guard let v = usage.job_cores?[String(job.id)] else { return nil }
-            return (job, v)
+        var parts = [(cores: Double, color: Color, who: String)]()
+        for job in jobs.filter(\.active).sorted(by: { $0.id < $1.id }) {
+            guard let used = usage.job_cores?[String(job.id)] else { continue }
+            parts.append((used, job.cpuColor, "#\(job.id) \(job.name) · \(job.agent)"))
         }
-        let sum = samples.reduce(0) { $0 + $1.1 }
+        for (i, app) in (usage.top ?? []).enumerated() {
+            parts.append((app.cores, outside.opacity(i % 2 == 0 ? 0.65 : 0.45), "\(app.name) · not a job"))
+        }
+        let sum = parts.reduce(0) { $0 + $1.cores }
         let scale = sum > busy ? busy / sum : 1
-        var slices = [Self]()
-        var end = 0.0
-        for (job, value) in samples {
-            end += value * scale / capacity
-            let label = String(format: "≈%.2f cores", value) + " · #\(job.id) \(job.name) · \(job.agent)"
-            slices.append(Self(end: end, color: job.cpuColor, label: label))
-        }
-        if sum < busy {
-            slices.append(Self(end: busy / capacity, color: hex(0x67b29d).opacity(0.48),
-                               label: String(format: "Other CPU activity · ≈%.2f cores", busy - sum)))
+        if sum < busy { parts.append((busy - sum, outside.opacity(0.25), "everything else")) }
+        var slices = [Self](), end = 0.0
+        for part in parts {
+            end += part.cores * scale / capacity
+            slices.append(Self(end: end, color: part.color, label: String(format: "≈%.2f cores · ", part.cores) + part.who))
         }
         slices.append(Self(end: 1, color: .primary.opacity(0.1), label: String(format: "Idle · %.2f cores", capacity - busy)))
         return slices
     }
+    private static let outside = hex(0x67b29d)
 }
 
 struct CPUBar: View {
@@ -298,7 +299,7 @@ struct UsageCard: View {
             percentMeter("GPU", now: u.gpu, mean: u.gpu_1m, values: hist.map { $0.count > 1 ? $0[1] : nil }, color: hex(0x3b6fd8),
                          holders: holders("gpu"), extra: u.gpu_gb.map { String(format: " · %.1f GB", $0) } ?? "")
             percentMeter("CPU", now: u.cpu, mean: u.cpu_1m, values: hist.map { $0.first ?? nil }, color: hex(0x2f9e6b),
-                         holders: [st.jobs.contains(where: \.active) ? "Hover for jobs" : "System"], extra: cores, slices: CPUSlice.slices(st.jobs, u))
+                         holders: [st.jobs.contains(where: \.active) ? "Hover for details" : "System"], extra: cores, slices: CPUSlice.slices(st.jobs, u))
             if let free = u.memory_free_pct {
                 let used = Double(100 - free), gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
                 Meter(name: "MEM", share: used / 100, text: "\(100 - free)%", values: hist.map { $0.count > 4 ? $0[4].map { 100 - $0 } : nil },
