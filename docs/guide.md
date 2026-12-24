@@ -83,9 +83,9 @@ to check its connection without adding a menu bar item.
 Both views share samples taken every five seconds. A job’s CPU use is
 the CPU time of its processes and everything they started, including children in
 process groups of their own and children that ended between samples. One core means
-one fully busy core. Work a job asks a system service to do does not count, except an
-iOS simulator: it counts for the job with a command that names its device ID, and shows
-outside the jobs, as `launchd_sim`, when no job does.
+one fully busy core. A service that macOS records as started for one of these processes,
+such as a virtual machine, counts too. An iOS simulator counts for the job with a command
+that names its device ID, and shows outside the jobs when no job does.
 Short jobs can finish between samples. Segment widths scale down if estimates exceed
 host usage.
 

@@ -234,6 +234,23 @@ def test_a_simulator_counts_for_the_job_that_names_its_device(monkeypatch: pytes
     assert reading(4, 20, 21, 30, 31)[1] == [{"name": "launchd_sim", "cores": 4.0}]  # the job is over
 
 
+def test_a_service_counts_for_the_program_that_asked_for_it(monkeypatch: pytest.MonkeyPatch):
+    """macOS starts a virtual machine or a browser's page process from launchd, and records whom it works for."""
+    asked = {90: 7, 96: 95, 97: 98, 95: 95}
+    monkeypatch.setattr(metrics, "_cpu_seconds", lambda pid: None)
+    monkeypatch.setattr(metrics, "_responsible", lambda pid: asked.get(pid, -1), raising=False)
+    rows = ["7 50 7 0:{0}.00 host", "90 1 90 0:{0}.00 /x/VirtualMachine", "91 90 91 0:{0}.00 helper", "95 1 95 0:{0}.00 /x/Browser",
+            "96 1 96 0:{0}.00 /x/WebContent", "97 1 97 0:{0}.00 one", "98 97 98 0:{0}.00 two", "99 1 99 0:{0}.00 alone"]
+    old = metrics.parse_ps("\n".join(rows).format("01"), {})
+    use = metrics.cpu_use(old, metrics.parse_ps("\n".join(rows).format("02"), old), 1)
+    monkeypatch.setattr(metrics, "_history", [{
+        "at": time.time(), "use": use, "ane_clients": [], "cpu": 10, "gpu": 0, "power_w": {"ane": None}, "ane_gbs": None,
+        "total_w": 0, "memory_free_pct": 40}])
+    data = metrics.snapshot([{"id": 1, "pgid": 7, "state": "RUNNING"}])
+    assert data["job_cores"] == {1: 3.0}
+    assert {a["name"]: a["cores"] for a in data["top"]} == {"Browser": 2.0, "one": 2.0, "alone": 1.0}
+
+
 def test_day_and_history_pages_hide_command_arguments(dashboard, monkeypatch: pytest.MonkeyPatch):
     request, _ = dashboard
     start = server.dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()

@@ -282,7 +282,7 @@ def sample_power() -> dict[str, Any]:
 
 class Process(NamedTuple):
     parent: int
-    app: str  # the program at the top of its process tree, below launchd
+    app: str  # the program at the top of its process tree, below launchd; for a service, the one that asked for it
     groups: tuple[int, ...]  # its process group, those of its ancestors, then the ones it has left
     seconds: float  # CPU time used, with that of its children that have ended
 
@@ -304,6 +304,18 @@ def _cpu_seconds(pid: int) -> float | None:
     return None if call(pid, 1, info) else (info[2] + info[3] + info[12] + info[13]) * tick
 
 
+_ask = None
+
+
+def _responsible(pid: int) -> int:
+    """The process macOS started this one for, such as the program that opened a virtual machine; itself or -1 if none."""
+    global _ask
+    if _ask is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        _ask = getattr(lib, "responsibility_get_pid_responsible_for_pid", lambda pid: -1)  # not a public call
+    return int(_ask(pid))
+
+
 def _seconds(clock: str) -> float:
     days, _, clock = clock.rpartition("-")
     total = 0.0
@@ -321,12 +333,15 @@ def parse_ps(text: str, before: dict[int, Process]) -> dict[int, Process]:
     def add(pid: int) -> Process:
         if pid not in found:
             _, parent, group, clock, command = rows[pid]
-            above = add(int(parent)) if int(parent) > 1 and int(parent) in rows else None
             left = [g for g in before[pid].groups if g in alive] if pid in before else []
             used = _cpu_seconds(pid)
-            found[pid] = Process(int(parent), above.app if above else Path(command).name,
-                                 tuple(dict.fromkeys([int(group), *(above.groups if above else ()), *left])),
-                                 _seconds(clock) if used is None else used)
+            alone = Process(int(parent), Path(command).name, tuple(dict.fromkeys([int(group), *left])),
+                            _seconds(clock) if used is None else used)
+            found[pid] = alone  # ends the search if two processes lead to each other
+            above = int(parent) if int(parent) > 1 else _responsible(pid)
+            if above in rows and above not in (pid, 1):
+                owner = add(above)
+                found[pid] = alone._replace(app=owner.app, groups=tuple(dict.fromkeys([int(group), *owner.groups, *left])))
         return found[pid]
 
     for pid in rows:
@@ -353,16 +368,13 @@ def cpu_use(before: dict[int, Process], now: dict[int, Process], secs: float) ->
 
 
 def credit_simulators(now: dict[int, Process]) -> None:
-    """Count an iOS simulator for the job with a command that names its device: macOS starts it from launchd, and the
-    process tree does not lead to that job. Once found, `parse_ps` keeps the link while the job lives."""
-    booted = {pid: p.groups[0] for pid, p in now.items() if p.parent == 1 and p.app == "launchd_sim"}
-    if not booted:
-        return
+    """Count an iOS simulator for the job with a command that names its device: macOS does not record who asked for it.
+    Once found, `parse_ps` keeps the link while the job lives."""
     commands = {int(pid): text for pid, text in re.findall(r"^ *(\d+) (.+)$", run(["ps", "-Ao", "pid=,command="]), re.M)}
-    for sim, group in booted.items():
-        device = re.search(r"/Devices/([0-9A-F-]{36})/", commands.get(sim, ""))
-        if device:
-            inside = [pid for pid, p in now.items() if group in p.groups]
+    for sim, command in commands.items():
+        device = re.match(r"launchd_sim .*/Devices/([0-9A-F-]{36})/", command)
+        if device and sim in now:
+            inside = [pid for pid, p in now.items() if now[sim].groups[0] in p.groups]
             asked = [g for pid, text in commands.items() if device[1] in text and pid in now and pid not in inside
                      for g in now[pid].groups]
             for pid in inside:
@@ -381,7 +393,8 @@ def sample_processes() -> tuple[list[tuple[str, tuple[int, ...], float]] | None,
     now = parse_ps(text, before)
     if not now:
         return None, now
-    credit_simulators(now)
+    if "launchd_sim" in text:
+        credit_simulators(now)
     _processes = clock, now
     return cpu_use(before, now, clock - at) if before else None, now
 
