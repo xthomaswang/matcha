@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- launchd agent for the matchad scheduler daemon: starts at login, restarts if it exits.
-     Fill in the @...@ placeholders (see Install in README.md), for example:
+     Fill in the @...@ placeholders (see Setup in docs/guide.md), for example:
        sed -e "s|@LABEL@|local.matchad|" -e "s|@MATCHAD@|$PWD/bin/matchad|" -e "s|@LOG@|$HOME/.local/state/matcha/matchad.out|" \
            -e "s|@PATH@|/opt/homebrew/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin|" \
            integrations/launchd/matchad.plist.in > ~/Library/LaunchAgents/local.matchad.plist

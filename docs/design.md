@@ -1,5 +1,10 @@
 # Design notes
 
+English · [简体中文](design.zh-CN.md)
+
+Why matcha works the way it does, with the measurements behind each choice. The rules themselves are in
+[scheduling](scheduling.md).
+
 ## Why CPU work is not serialised
 
 The first version had a CPU lane next to the GPU lane, and a CPU job waited for the CPU job before it. The
@@ -26,7 +31,7 @@ kept as a hint for the job's worker count rather than a reservation matcha canno
 One case was left open: an important job that saturates the machine. On 2026-12-06 the owner's p1 jobs kept
 the load average at 23.6 on 18 cores, and other agents' tests still started at once. A CPU job of a lower level
 now waits while a higher level's job runs and the load average is above the core count (see
-[scheduling](scheduling.md)). The load average costs one system call; the declared `-c N` is not used, because
+[scheduling](scheduling.md#when-the-cpus-are-full)). The load average costs one system call; the declared `-c N` is not used, because
 in 703 CPU jobs since the switch only 9 gave one. In the five days of usage samples before the change, more than
 12 busy processes were seen 2.6% of the time, almost all of it that evening, and the rule would have held back
 none of the 2480 CPU jobs started in those days.
@@ -94,7 +99,7 @@ raises its own limit when it starts (to 1048576, or to 10240 if macOS refuses th
 
 ## Known warts
 
-- A daemon restart disconnects `mrun` clients; their jobs keep running and are adopted (see scheduling.md).
+- A daemon restart disconnects `mrun` clients; their jobs keep running and are adopted (see [scheduling](scheduling.md#daemon-restart)).
 - A job is started under `/bin/sh` (to record its exit status), so a stopped job's exit code is the shell's
   (143 after `SIGTERM`), not the command's own, and a command that cannot be started ends with exit code 127.
 - `malloc` shares its name with the C library function. There is no shell command of that name, but searching
