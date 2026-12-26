@@ -196,7 +196,8 @@ function cpuUse(j,u) {
   return `<span title="${pct.toFixed(1)}% of machine CPU capacity">${v.toFixed(2)} cores
     <div class="share"><div style="width:${pct}%"></div></div></span>`;
 }
-const needs = (j,more='') => `<span class="res ${j.resource}">${j.resource==='exclusive'?'GPU + CPU':j.resource.toUpperCase()}${more}</span>`;
+const tint = j => j.resource==='share' ? 'gpu' : j.resource;
+const needs = (j,more='') => `<span class="res ${tint(j)}">${({exclusive:'GPU + CPU',share:'GPU shared'})[j.resource] ?? j.resource.toUpperCase()}${more}</span>`;
 const rows = (list, info, held) => '<ul>'+list.map(j=>`<li>
     <div>${esc(j.name)} ${needs(j,' · P'+j.priority)}<small>#${j.id}${held?' · '+esc(j.agent):''}</small></div>
     <div class="info">${info(j)}</div>
@@ -211,7 +212,11 @@ const clock = s => new Date(Date.now()+s*1000).toLocaleString([],{...(s<86400?{}
 // When each job runs at the latest, in seconds from now and in queue order: every job is taken to use its whole time
 // limit, so most start earlier. Follows sched.conflicts, as plan() in the menu bar app does. Infinity: not known.
 function plan(jobs, holder) {
-  const clash = (a,b) => a.resource==='exclusive' || b.resource==='exclusive' || (usesGPU(a) && usesGPU(b));
+  const clash = (a,b) => {
+    if (a.resource==='exclusive' || b.resource==='exclusive') return true;
+    const ordinary = [a,b].filter(j=>j.resource!=='share');
+    return usesGPU(a) && usesGPU(b) && (ordinary.length!==1 || ordinary[0].priority===0);
+  };
   const slots = jobs.filter(isActive).map(job => {
     const used = seconds(job.elapsed);
     return {job, start:-used, end:Math.max(0,seconds(job.limit)-used)};
@@ -239,7 +244,7 @@ function blocks(slots) {
 }
 function describe(b) {
   if (b.slots.length>1) return b.slots.length+' jobs: '+b.slots.map(s=>s.job.name).join(', ');
-  const {job:j, start} = b.slots[0], name = `#${j.id} ${j.name}`+(j.resource==='exclusive'?' · GPU + CPU':'');
+  const {job:j, start} = b.slots[0], name = `#${j.id} ${j.name}`+({exclusive:' · GPU + CPU',share:' · shares the GPU'}[j.resource] ?? '');
   return isActive(j) ? `${name} · ${j.state==='COMPLETING'?'stopping':j.elapsed+' / '+j.limit} · P${j.priority}`
     : `${name} · starts by ${clock(start)} · limit ${j.limit} · P${j.priority} · ${j.reason}`;
 }
@@ -265,7 +270,7 @@ function schedule(data) {
       keys.push(key);
       const bars = blocks(own).map(b => {
         const job = b.slots[0].job, left = x(b.start), width = x(b.end)-left, done = isActive(job) ? 100*(past-left)/(width||1) : 0;
-        return `<i class="${isActive(job)?job.resource:'queued'}" data-tip="${esc(describe(b))}" data-at="${esc(key)} ${job.id}"
+        return `<i class="${isActive(job)?tint(job):'queued'}" data-tip="${esc(describe(b))}" data-at="${esc(key)} ${job.id}"
           style="left:${left}%;width:calc(${width}% - 1px)"><b style="width:${done}%"></b><em>${b.slots.length>1?b.slots.length+' jobs':esc(job.name)}</em></i>`;
       }).join('');
       return `<div class="agent" data-row="${esc(key)}"><button aria-expanded="${opened.has(key)}">${esc(agent)}</button><span>${running||''}</span>
@@ -277,10 +282,10 @@ function schedule(data) {
         })}</div>`:'');
     }).join('');
   };
-  const gpu = active.find(s=>usesGPU(s.job)), cpu = active.filter(s=>!usesGPU(s.job)).length, guess = slots.some(s=>s.job.limit.endsWith('~'));
+  const onGPU = active.filter(s=>usesGPU(s.job)), gpu = onGPU.find(s=>s.job.resource!=='share') ?? onGPU[0], cpu = active.filter(s=>!usesGPU(s.job)).length, guess = slots.some(s=>s.job.limit.endsWith('~'));
   const focus = document.activeElement?.closest('.agent')?.dataset.row;
   $('schedule').innerHTML = (slots.length?`<div class="ticks" aria-hidden="true"><div>${ticks}</div></div>`:'')+
-    group('GPU', gpu ? gpu.job.name+(gpu.end===Infinity?' · no time limit':` · ${gpu.job.limit.endsWith('~')?'about':'up to'} ${span(gpu.end)} left`)
+    group('GPU', gpu ? gpu.job.name+(gpu.end===Infinity?' · no time limit':` · ${gpu.job.limit.endsWith('~')?'about':'up to'} ${span(gpu.end)} left`)+(onGPU.length>1?` · +${onGPU.length-1} shared`:'')
       : data.holder ? `held by ${data.holder} outside matcha` : 'free', slots.filter(s=>usesGPU(s.job)))+
     group('CPU', gpu?.job.resource==='exclusive' ? 'held by '+gpu.job.name : cpu ? cpu+' running' : 'free', slots.filter(s=>!usesGPU(s.job)));
   if (focus) [...document.querySelectorAll('.agent')].find(row=>row.dataset.row===focus)?.querySelector('button').focus();
@@ -314,14 +319,14 @@ function timeline(h, live) {
     const tracks = [];
     let bars='';
     for(const j of jobs) {
-      if (j.resource!==resource && j.resource!=='exclusive') continue;
+      if (tint(j)!==resource && j.resource!=='exclusive') continue;
       const left=x(j.started_at), right=x(j.ended_at ?? now);
       if (right<=0 || left>=100) continue;
       let n=tracks.findIndex(end=>end<=left);
       if(n<0) n=tracks.length;
       tracks[n]=right;
       const tip=`#${j.id} · ${j.name} · ${j.agent} · ${stamp(j.started_at)} – ${j.ended_at?stamp(j.ended_at):'now'}`;
-      bars+=`<i class="${j.resource}" title="${esc(tip)}" style="left:${left}%;width:${right-left}%;top:${3+n*12}px"></i>`;
+      bars+=`<i class="${tint(j)}" title="${esc(tip)}" style="left:${left}%;width:${right-left}%;top:${3+n*12}px"></i>`;
     }
     return `<div class="lane"><b>${resource.toUpperCase()}</b><div class="rail" style="height:${6+12*Math.max(1,tracks.length)}px">
       ${bars}<span style="left:${x(now)}%"></span></div></div>`;

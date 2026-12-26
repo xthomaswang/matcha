@@ -2,17 +2,20 @@
 
 ## Job kinds and the conflict rule
 
-Every job books exactly one of three kinds:
+Every job books exactly one of four kinds:
 
 | Kind | Flag | Meant for |
 |---|---|---|
 | GPU | `-G` | anything that uses the GPU or a local model server |
+| shared GPU | `-G --share` | small GPU jobs: short, little memory, not timed |
 | CPU | `-c [N]` | tests, builds, CPU batch work, Neural Engine (Core ML) work |
 | exclusive | `--exclusive` | timing runs that need a quiet machine |
 
 There is one rule: **two jobs conflict if either is exclusive or both are GPU jobs.** Everything else runs side
 by side. So any number of CPU jobs run together and next to one GPU job; a second GPU job waits; an exclusive job
-waits for everything and blocks everything. The same rule decides starting, backfill, preemption and `matcha asked`.
+waits for everything and blocks everything. A shared GPU job is the exception among GPU jobs: it runs beside one
+ordinary GPU job, but not beside another shared one or beside the owner's (p0) GPU job. The same rule decides
+starting, backfill, preemption and `matcha asked`.
 
 The CLI prints a reminder on stderr for each `--exclusive` submission. The time limit and priority stay as requested.
 For ordinary GPU evaluations, use `-G` so CPU work can continue.
@@ -22,9 +25,14 @@ higher level runs and the CPUs are full. Full means the 1-minute load average, p
 the last minute (the load average has not caught up with them yet), is above the number of cores. Jobs of the same
 level never hold each other back, and GPU and exclusive jobs are not affected.
 
+Only the job itself knows that it is small, so nothing is shared unless `--share` is given; matcha checks no size. While
+macOS reports memory pressure, a shared job does not start beside another GPU job (reason `MemoryTight`) and waits
+for the GPU like any other. A GPU job cannot refuse company: book `--exclusive` when you measure its speed.
+
 A GPU or exclusive job holds the GPU lock file while it runs (`gpu_lock` in the config). The file names the
 holder and the job id, and other tools on the machine can read it. If a process outside matcha holds the lock, GPU
-jobs wait until it is released.
+jobs wait until it is released. A shared job waits for such a process too, but never takes the lock: it leaves it to
+the ordinary GPU job, so the lock is free while only a shared job runs.
 
 `-c N` is advisory: matcha does not count or reserve cores. N reaches the job as `MATCHA_CPUS_PER_TASK` so the job can
 size its own worker pool.

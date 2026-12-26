@@ -35,6 +35,7 @@ def d(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> daemon.MatchaDaemon:
     monkeypatch.setenv("MATCHA_AUTOSTART", "0")
     monkeypatch.setenv("MATCHA_NOW", T0)
     monkeypatch.setattr(procs, "cpu_full", lambda recent: False)  # not this machine's load average
+    monkeypatch.setattr(procs, "memory_tight", lambda: False, raising=False)  # nor its memory
     db.init_db()
     return daemon.MatchaDaemon()
 
@@ -116,6 +117,78 @@ def test_a_second_gpu_job_waits(d: daemon.MatchaDaemon) -> None:
     assert st(g1)[0] == "RUNNING" and st(g2) == ("PENDING", "Resources")
     end(d, g1)
     assert st(g2)[0] == "RUNNING"
+
+
+def test_a_shared_gpu_job_runs_beside_one_gpu_job(d: daemon.MatchaDaemon) -> None:
+    g, s = book(d, "gpu"), book(d, "share")
+    assert st(g)[0] == st(s)[0] == "RUNNING"
+    assert (lock.read_lock() or {}).get("job_id") == str(g)
+    s2, g2 = book(d, "share"), book(d, "gpu")  # one of each kind at a time
+    assert st(s2) == st(g2) == ("PENDING", "Resources")
+    end(d, s)
+    assert st(s2)[0] == "RUNNING" and st(g2)[0] == "PENDING"
+    assert (lock.read_lock() or {}).get("job_id") == str(g)  # a shared job never held it
+    end(d, g)
+    assert st(g2)[0] == "RUNNING"
+
+
+def test_a_gpu_job_starts_beside_a_shared_one_and_takes_the_lock(d: daemon.MatchaDaemon) -> None:
+    s = book(d, "share")
+    assert st(s)[0] == "RUNNING" and lock.read_lock() is None
+    g = book(d, "gpu")
+    assert st(g)[0] == "RUNNING" and (lock.read_lock() or {}).get("job_id") == str(g)
+
+
+def test_a_shared_job_queues_for_the_gpu_while_memory_is_tight(d: daemon.MatchaDaemon, monkeypatch: pytest.MonkeyPatch) -> None:
+    tight = [True]
+    monkeypatch.setattr(procs, "memory_tight", lambda: tight[0])
+    g, s = book(d, "gpu"), book(d, "share")
+    assert st(g)[0] == "RUNNING" and st(s) == ("PENDING", "MemoryTight")
+    tight[0] = False
+    d.tick()
+    assert st(s)[0] == "RUNNING"
+    end(d, s)
+    end(d, g)
+    tight[0] = True
+    assert st(book(d, "share"))[0] == "RUNNING"  # with the GPU to itself it starts like any other GPU job
+
+
+def test_a_shared_job_never_runs_beside_the_owners_gpu_job(d: daemon.MatchaDaemon) -> None:
+    s = book(d, "share")
+    owner = book(d, "gpu", agent="user")
+    d.tick()
+    assert st(owner)[0] == "RUNNING" and st(s) == ("SUSPENDED", f"PreemptedBy:{owner}")
+    s2 = book(d, "share")
+    assert st(s2) == ("PENDING", "Resources")
+    end(d, owner)
+    assert st(s)[0] == "RUNNING" and st(s2)[0] == "PENDING"
+
+
+def test_exclusive_waits_for_a_shared_job_and_holds_later_ones_back(d: daemon.MatchaDaemon) -> None:
+    s = book(d, "share")
+    x = book(d, EXCL)
+    assert st(x) == ("PENDING", "Resources")
+    end(d, s)
+    assert st(x)[0] == "RUNNING"
+    assert st(book(d, "share")) == ("PENDING", "Resources")
+
+
+def test_a_shared_job_waits_while_another_tool_holds_the_gpu_lock(d: daemon.MatchaDaemon) -> None:
+    lock.lock_path().write_text("holder: another tool\n")  # it cannot say whether it minds company
+    s = book(d, "share")
+    assert st(s)[0] == "PENDING" and (st(s)[1] or "").startswith("GpuLock:")
+    lock.lock_path().unlink()
+    d.tick()
+    assert st(s)[0] == "RUNNING"
+
+
+def test_low_priority_shared_jobs_stay_out_of_a_night_window_with_work(d: daemon.MatchaDaemon, monkeypatch: pytest.MonkeyPatch) -> None:
+    with db.connect() as conn:
+        d._job_from_params(conn, {"lanes": "gpu", "time_limit_s": 60, "agent": "a", "partition": "night"}, mode="alloc")
+    night = config.in_night_window(config.now_dt())[1].timestamp() + 60
+    monkeypatch.setattr(procs, "power_ok", lambda: (False, "battery"))  # the night job itself may not start
+    monkeypatch.setenv("MATCHA_NOW", config.ts_to_dt(night).isoformat())
+    assert st(book(d, "share")) == ("PENDING", "NightWindow")
 
 
 def test_exclusive_waits_for_everything_and_blocks_everything(d: daemon.MatchaDaemon) -> None:

@@ -17,7 +17,7 @@ struct Job: Decodable, Identifiable {
     var waiting: Bool { !active }
     var active: Bool { state == "RUNNING" || state == "COMPLETING" }
     static let gpu = hex(0x478eea)
-    var tint: Color { resource == "exclusive" ? .purple : resource == "gpu" ? Job.gpu : hex(0x30ad83) }
+    var tint: Color { resource == "exclusive" ? .purple : usesGPU ? Job.gpu : hex(0x30ad83) }
     var summary: String { "#\(id) \(name) · \(agent) · P\(priority) · \(state.lowercased()) · \(active ? "\(elapsed) / \(limit)" : reason)" }
 
     /// "HH:MM:SS" or "MM:SS" in seconds. No limit is infinity; a trailing "~" marks a limit that is only a guess.
@@ -26,9 +26,14 @@ struct Job: Decodable, Identifiable {
     }
     var softLimit: Bool { limit.hasSuffix("~") }
     var usesGPU: Bool { resource != "cpu" }
-    /// The daemon's rule (sched.conflicts): an exclusive job shares with nothing, and the GPU takes one job.
+    var shares: Bool { resource == "share" }
+    var note: String { resource == "exclusive" ? " · GPU + CPU" : shares ? " · shares the GPU" : "" }
+    /// The daemon's rule (sched.conflicts): an exclusive job shares with nothing, and the GPU takes one job and one
+    /// --share job beside it, unless the first is the owner's (priority 0).
     func conflicts(_ other: Job) -> Bool {
-        resource == "exclusive" || other.resource == "exclusive" || (usesGPU && other.usesGPU)
+        if resource == "exclusive" || other.resource == "exclusive" { return true }
+        let ordinary = [self, other].filter { !$0.shares }
+        return usesGPU && other.usesGPU && (ordinary.count != 1 || ordinary[0].priority == 0)
     }
 }
 
@@ -71,7 +76,7 @@ func summarize(_ st: Snapshot?) -> Summary {
         return Summary(color: .systemGray, headline: "matcha offline", detail: "Start matcha web on port \(port)")
     }
     let detail = "\(st.jobs.filter(\.active).count) running · \(st.jobs.filter(\.waiting).count) waiting"
-    let gpu = st.jobs.first { $0.active && $0.resource != "cpu" }
+    let onGPU = st.jobs.filter { $0.active && $0.usesGPU }, gpu = onGPU.first { !$0.shares } ?? onGPU.first
     if let who = gpu?.agent ?? st.holder {
         let label = gpu?.resource == "exclusive" ? "Exclusive" : "GPU"
         return Summary(color: .systemOrange, headline: "\(label) · \(who)", detail: detail)
@@ -285,9 +290,7 @@ struct UsageCard: View {
     let st: Snapshot, u: Usage
     var old: Bool { st.usage == nil }
     var body: some View {
-        let holders = { (l: String) -> [String] in
-            Array(Set(st.jobs.filter { $0.active && ($0.resource == l || $0.resource == "exclusive") }.map(\.agent))).sorted()
-        }
+        let holders = Array(Set(st.jobs.filter { $0.active && $0.usesGPU }.map(\.agent))).sorted()
         let hist = u.hist ?? []
         let cores = u.cpu.flatMap { c in u.cores.map { String(format: " · %.1f of %d cores", c / 100 * Double($0), $0) } } ?? ""
         let ane = aneValue(u), aneSeries = hist.map { $0.count > 2 ? $0[2] : nil }
@@ -297,7 +300,7 @@ struct UsageCard: View {
         Card(title: old ? "In use" : "In use now",
              trailing: old ? "last reading \(u.at.map { fmt(Date(timeIntervalSince1970: $0), "HH:mm:ss") } ?? "")" : "line: last 10 min") {
             percentMeter("GPU", now: u.gpu, mean: u.gpu_1m, values: hist.map { $0.count > 1 ? $0[1] : nil }, color: hex(0x3b6fd8),
-                         holders: holders("gpu"), extra: u.gpu_gb.map { String(format: " · %.1f GB", $0) } ?? "")
+                         holders: holders, extra: u.gpu_gb.map { String(format: " · %.1f GB", $0) } ?? "")
             percentMeter("CPU", now: u.cpu, mean: u.cpu_1m, values: hist.map { $0.first ?? nil }, color: hex(0x2f9e6b),
                          holders: [st.jobs.contains(where: \.active) ? "Hover for details" : "System"], extra: cores, slices: CPUSlice.slices(st.jobs, u))
             if let free = u.memory_free_pct {
@@ -389,7 +392,7 @@ struct Block {
         guard slots.count == 1, let s = slots.first else {
             return "\(slots.count) jobs: " + slots.map(\.job.name).joined(separator: ", ")
         }
-        let j = s.job, both = j.resource == "exclusive" ? " · GPU + CPU" : ""
+        let j = s.job, both = j.note
         if j.active { return "#\(j.id) \(j.name)\(both) · \(j.state == "COMPLETING" ? "stopping" : "\(j.elapsed) / \(j.limit)") · P\(j.priority)" }
         return "#\(j.id) \(j.name)\(both) · by \(fmt(Date(timeIntervalSinceNow: s.start), s.start < 86400 ? "HH:mm" : "MMM d HH:mm")) · limit \(j.limit) · P\(j.priority) · \(j.reason)"
     }
@@ -478,12 +481,12 @@ struct Timeline: View {
 
     var body: some View {
         let slots = plan(st), active = slots.filter(\.job.active), queued = slots.count - active.count
-        let gpu = active.first(where: \.job.usesGPU), cpu = active.filter { $0.job.resource == "cpu" }
+        let onGPU = active.filter(\.job.usesGPU), gpu = onGPU.first { !$0.job.shares } ?? onGPU.first, cpu = active.filter { $0.job.resource == "cpu" }
         let last = slots.map(\.end).max() ?? 0, guess = slots.contains(where: \.job.softLimit)
         let axis = Axis(end: max(600, slots.map(\.end).filter(\.isFinite).max() ?? 0))
         let gpuRows = rows("GPU", slots.filter(\.job.usesGPU)), cpuRows = rows("CPU", slots.filter { !$0.job.usesGPU })
         let note = pointer.flatMap { p in (gpuRows + cpuRows).first { $0.key == p.row }.flatMap { Track.hit(p, $0, axis) }?.text }
-        let gpuStatus = gpu.map { $0.job.name + ($0.end.isFinite ? " · \($0.job.softLimit ? "about" : "up to") \(span($0.end)) left" : " · no time limit") }
+        let gpuStatus = gpu.map { $0.job.name + ($0.end.isFinite ? " · \($0.job.softLimit ? "about" : "up to") \(span($0.end)) left" : " · no time limit") + (onGPU.count > 1 ? " · +\(onGPU.count - 1) shared" : "") }
             ?? st.holder.map { "held by \($0) outside matcha" } ?? "free"
         let cpuStatus = gpu?.job.resource == "exclusive" ? "held by \(gpu!.job.name)" : cpu.isEmpty ? "free" : "\(cpu.count) running"
         let lanes = VStack(alignment: .leading, spacing: 6) {

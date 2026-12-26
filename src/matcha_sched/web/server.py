@@ -43,7 +43,7 @@ def _schedule(jobs: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
                 row["rank"] = rank
             if reason == "Resources":
                 blockers = [r for r in running if r.get("preempted_by") != j["id"]
-                            and sched.conflicts(r["lanes"], j["lanes"])]
+                            and sched.conflicts(r, j)]
                 if blockers:
                     ids = ", ".join(f"#{r['id']}" for r in blockers)
                     if j["lanes"] == config.EXCLUSIVE:
@@ -56,7 +56,7 @@ def _schedule(jobs: list[dict[str, Any]], now: float) -> list[dict[str, Any]]:
                 row["reason"] = "Dependency " + (j.get("dependency") or "")
             else:
                 row["reason"] = {
-                    "MachineBusy": "CPU busy with higher priority work", "BackfillReserved": "Earlier reservation",
+                    "MachineBusy": "CPU busy with higher priority work", "MemoryTight": "Memory nearly full", "BackfillReserved": "Earlier reservation",
                     "GpuLock": "External GPU lock", "BeginTime": "Delayed start", "NightWindow": "Night window",
                     "BatteryLow": "Low battery",
                 }.get(reason, reason)

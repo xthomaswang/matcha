@@ -11,6 +11,7 @@ This Mac is shared with other agents. Run heavy work through the queue, with `-A
 
 ```sh
 mrun -G -t 45m -A AGENT -J eval -- python eval.py      # GPU or local model server: one job at a time
+mrun -G --share -t 2m -A AGENT -J embed -- python embed.py  # small GPU job: runs beside the one above
 mrun -c -t 20m -A AGENT -J tests -- pytest -n 8        # tests, builds: run alongside other CPU jobs
 mrun --exclusive -t 15m -A AGENT -J bench -- ./bench.sh  # timing runs only: waits until the machine is quiet
 mbatch -G -t 2h -A AGENT -J train -- python train.py   # in the background; prints the job id
@@ -18,6 +19,9 @@ mbatch -G -t 2h -A AGENT -J train -- python train.py   # in the background; prin
 
 - `-G` for anything that touches the GPU or the local model server; `-c` for tests, builds and Neural Engine
   (Core ML) work; `--exclusive` only for measurements. Reading files, git and single-file checks need nothing.
+- Add `--share` to `-G` when the job is short, needs little memory and its speed is not being measured. It then runs
+  beside a GPU job instead of waiting for it, takes up to a few times longer than alone, and slows the other job by
+  up to about a quarter while it runs. A long job, a big model or a model server books plain `-G`.
 - `-t` is a hard limit: at the limit the job gets `SIGTERM`, then `SIGKILL` 30 s later. Base it on similar runs plus headroom.
   Queue time is excluded. Long limits can prevent a job from fitting in a gap.
 - `mrun` returns the command's exit code. If it exits 1 saying the connection closed, the job may still be

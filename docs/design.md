@@ -31,6 +31,31 @@ in 703 CPU jobs since the switch only 9 gave one. In the five days of usage samp
 12 busy processes were seen 2.6% of the time, almost all of it that evening, and the rule would have held back
 none of the 2480 CPU jobs started in those days.
 
+## Why a small GPU job may share
+
+One GPU job at a time is right for jobs that fill the GPU or the memory, and wasteful for the rest. In the queue's
+history from 2026-12-15 to 12-25, 528 of 1114 GPU jobs ran for less than 30 s. Together they ran for 1.1 hours and
+waited for 16.9, 81% of that behind jobs of more than two minutes and 2% behind each other.
+
+About half of that wait was not a reason to share: 41 jobs of less than 2 s that asked no model server, mostly steps
+that prepare a run, waited for 8.5 hours, and `-c` would have been the right booking for them. Run again through the
+scheduler, the same history saves 15 hours of waiting for results with `--share` on every job of less than 30 s,
+about 6 of them beyond what `-c` on those 41 jobs saves alone.
+
+Measured on 2026-12-25 on an M5 Max with 128 GB (macOS 27.2 build 26B123, Xcode 27.3 build 27C47), with memory to
+spare: a 9B model working for 20 s, and four small jobs of 2 to 4 s submitted as it started, two rounds each way:
+
+| Small jobs booked with | Mean time to a small result | The long job's work | Everything done |
+|---|---|---|---|
+| `-G` | 30.6 s | 20.6 s | 35.4 s |
+| `-G --share` | 18.6 s | 26.3 s | 28.2 s |
+
+So the long job pays: about half a second for each second of small work. That is why sharing has to be asked for, and
+why only one job at a time may do it: in another run, three small jobs at once cost the long job more per second of
+small work than one after another did (0.33 s against 0.14 to 0.27 s beside a job that keeps the GPU full). The
+memory check exists because equal jobs that did not fit in memory together crashed (8 of 16), and macOS reported
+memory pressure in every round where that happened.
+
 ## What a job inherits
 
 A job gets its environment from the shell that submitted it, and its priority and open-file limit from the daemon.

@@ -8,6 +8,7 @@ Does not own: the decisions themselves (sched.py), the RPC server (server.py), d
 """
 from __future__ import annotations
 
+import ctypes
 import datetime as dt
 import fnmatch
 import json
@@ -72,6 +73,14 @@ def power_ok() -> tuple[bool, str]:
 def cpu_full(recent: int) -> bool:
     """Whether the CPUs are full: the 1-minute load average, plus `recent` jobs too new to show in it, exceeds the cores."""
     return os.getloadavg()[0] + recent > (os.cpu_count() or 1)
+
+
+def memory_tight() -> bool:
+    """Whether macOS reports memory pressure (its level: 1 normal, 2 warning, 4 critical). Unreadable counts as tight."""
+    level, size = ctypes.c_int(), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    failed = ctypes.CDLL(None).sysctlbyname(
+        b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None, ctypes.c_size_t(0))
+    return failed != 0 or level.value != 1
 
 
 def _parse_dependency(dep: str | None) -> tuple[str, list[int]] | None:
@@ -475,7 +484,13 @@ class JobControl:
 
     def _launch_job(self, conn: Any, j: dict[str, Any], now: float) -> bool:
         L = config.lane_set(j["lanes"])
-        need_lock = ("gpu" in L) and (j["mode"] != "test")
+        need_lock = ("gpu" in L) and (j["mode"] != "test") and j["lanes"] != config.SHARE
+        if j["lanes"] == config.SHARE:  # leaves the lock to the GPU job beside it, but respects another tool's
+            cur = lock.read_lock()
+            holder = db.get_job(conn, int(cur["job_id"])) if cur and cur.get("job_id", "").isdigit() else None
+            if cur and not (holder and holder["state"] in db.RUNNING_STATES):
+                db.update_job(conn, j["id"], state_reason=f"GpuLock:held by {cur.get('holder', '?')!r}")
+                return False
         if need_lock:
             err = lock.acquire_lock(j["id"], j["agent"], j["name"], int(j["time_limit_s"] or 0))
             if err is not None:
@@ -572,7 +587,7 @@ class JobControl:
 
     def _dispatch_with_backfill(self, conn: Any, ref_dt: dt.datetime, active: list[sched.Job]) -> None:
         now = ref_dt.timestamp()
-        reasons = sched.dispatch(active, now, self._blocked(active, ref_dt), lambda j: self._launch_job(conn, j, now), cpu_full)
+        reasons = sched.dispatch(active, now, self._blocked(active, ref_dt), lambda j: self._launch_job(conn, j, now), cpu_full, memory_tight)
         for j in active:
             why = reasons.get(j["id"])
             if why is not None and why != j.get("state_reason"):

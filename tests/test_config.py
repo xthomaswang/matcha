@@ -114,3 +114,11 @@ def test_cancel_socket_outlasts_daemon_wait(monkeypatch: pytest.MonkeyPatch) -> 
         with pytest.raises(ConnectionRefusedError):
             protocol.rpc("cancel", {"ids": [42], "wait": wait}, autostart=False)
     assert seen[0] == 15 and seen[1] > protocol.CANCEL_WAIT
+
+
+def test_share_goes_with_the_gpu_flag() -> None:
+    assert config.parse_lanes(True, False, None, share=True) == "share"
+    assert config.parse_lanes(False, False, "gpu:1", share=True) == "share"
+    for gpu, cpu, exclusive in ((False, True, False), (False, False, False), (True, False, True)):
+        with pytest.raises(ValueError, match="--share"):
+            config.parse_lanes(gpu, cpu, None, exclusive, share=True)

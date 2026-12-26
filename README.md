@@ -11,7 +11,7 @@
 
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
-Submit once. matcha runs tests in parallel, gives one job at a time the GPU,
+Submit once. matcha runs tests in parallel, gives the GPU to one job at a time (a small one can run beside it),
 and schedules waiting jobs by priority, then arrival time.
 
 Works with **Codex**, **Claude Code**, **Gemini CLI**, **Antigravity** and other
@@ -34,7 +34,8 @@ Use `mbatch` for a background job and `mqueue` to check progress.
 | Flag | Use for | Runs alongside |
 | --- | --- | --- |
 | `-c` | Tests, builds, Neural Engine | Other CPU jobs and one GPU job |
-| `-G` | GPU work, local model servers | CPU jobs |
+| `-G` | GPU work, local model servers | CPU jobs and one `--share` job |
+| `-G --share` | Small GPU jobs: short, little memory, not timed | CPU jobs and one GPU job |
 | `--exclusive` | Timing benchmarks | No other matcha jobs |
 
 Give each agent a name with `-A`. The `-t` limit excludes queue time.

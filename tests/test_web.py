@@ -291,3 +291,16 @@ def test_exclusive_wait_names_the_busy_resource(lane, expected):
     ], 80)
     assert rows[1]["reason"] == f"Waiting for {expected} · #12"
     assert rows[2]["reason"] == "External GPU lock"
+
+
+def test_a_queued_job_names_only_the_jobs_it_waits_for():
+    base = {"priority": 3, "agent": "batch", "elapsed_s": 0, "name": "example", "exit_code": None, "time_limit_s": 60,
+            "started_at": 23, "submitted_at": 20, "state_reason": None}
+    rows = server._schedule([
+        {**base, "id": 1, "state": "RUNNING", "lanes": "gpu"},
+        {**base, "id": 2, "state": "RUNNING", "lanes": "share"},
+        {**base, "id": 3, "state": "PENDING", "lanes": "share", "state_reason": "Resources"},
+        {**base, "id": 4, "state": "PENDING", "lanes": "gpu", "state_reason": "Resources"},
+    ], 30)
+    assert [r["resource"] for r in rows] == ["gpu", "share", "share", "gpu"]
+    assert [r["reason"] for r in rows[2:]] == ["Waiting for #2", "Waiting for #1"]

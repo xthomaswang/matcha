@@ -84,7 +84,7 @@ def _res_label(lanes: str) -> str:
 
 
 def _c_res(res: str) -> str:
-    return c(res, "magenta" if res.strip() == "gpu" else "blue" if res.strip() == "cpu" else "cyan")
+    return c(res, "magenta" if res.strip() in ("gpu", config.SHARE) else "blue" if res.strip() == "cpu" else "cyan")
 
 
 AGENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_", "CODEX_", "ANTIGRAVITY", "GEMINI_CLI")  # set in coding agents' shells
@@ -148,6 +148,7 @@ def _resolve_lanes(args: argparse.Namespace) -> str:
         getattr(args, "cpu", False) or cpus is not None,
         getattr(args, "gres", None),
         getattr(args, "exclusive", False),
+        getattr(args, "share", False),
     )
     if lanes == config.EXCLUSIVE:
         print(f"[{config.PROG}] --exclusive blocks both CPU and GPU jobs. "
@@ -172,7 +173,7 @@ def _print_queue(res: dict[str, Any], as_json: bool = False, show_header: bool =
     if show_header:
         live = [j for j in jobs if j["state"] in ("RUNNING", "COMPLETING")]
         excl_h = [j["agent"] for j in live if j["lanes"] == config.EXCLUSIVE]
-        gpu_h = [j["agent"] for j in live if j["lanes"] == "gpu"]
+        gpu_h = [j["agent"] for j in live if j["lanes"] in ("gpu", config.SHARE)]
         n_cpu = sum(1 for j in live if j["lanes"] == "cpu")
         ref_dt = config.ts_to_dt(now) or config.now_dt()
         lk_str = lk.get("holder") if lk else "free"
@@ -188,7 +189,7 @@ def _print_queue(res: dict[str, Any], as_json: bool = False, show_header: bool =
     if not jobs:
         print(c("  (queue empty)", "dim"))
         return
-    print(f"{'JOBID':>6}  {'PART':<7} {'RES':<4} {'PRI':<3} {'ST':<4} {'ACCOUNT':<16} {'NAME':<20} {'TIME':>8}  {'LIMIT':>8}  {'REASON'}")
+    print(f"{'JOBID':>6}  {'PART':<7} {'RES':<5} {'PRI':<3} {'ST':<4} {'ACCOUNT':<16} {'NAME':<20} {'TIME':>8}  {'LIMIT':>8}  {'REASON'}")
     for j in jobs:
         el = config.fmt_duration(_live_elapsed(j, now)) if j["state"] in ("RUNNING", "SUSPENDED", "COMPLETING") else "00:00"
         lim = config.fmt_duration(j["time_limit_s"]) if j.get("time_limit_s") else "UNLIM"
@@ -201,7 +202,7 @@ def _print_queue(res: dict[str, Any], as_json: bool = False, show_header: bool =
         if j["state"] == "SCHEDULED" and j.get("next_run_at"):
             ndt = config.ts_to_dt(j["next_run_at"])
             reason = f"cron:{j['cron_expr']} next:{ndt:%m-%d %H:%M}" if ndt else f"cron:{j['cron_expr']}"
-        res_col = _c_res(f"{_res_label(j['lanes']):<4}")
+        res_col = _c_res(f"{_res_label(j['lanes']):<5}")
         st_col = _c_state(f"{_state_short(j['state']):<4}")
         print(
             f"{j['id']:>6}  {j['partition']:<7} {res_col} {_c_pri(j['priority'])} "
@@ -530,13 +531,13 @@ def cmd_acct(args: argparse.Namespace) -> int:
     if not jobs:
         print(c("  (no completed jobs)", "dim"))
         return 0
-    print(f"{'JOBID':>6}  {'RES':<4} {'STATE':<10} {'EXIT':>4}  {'ELAPSED':>8}  {'LIMIT':>8}  {'ACCOUNT':<16} {'NAME':<20} {'LOG'}")
+    print(f"{'JOBID':>6}  {'RES':<5} {'STATE':<10} {'EXIT':>4}  {'ELAPSED':>8}  {'LIMIT':>8}  {'ACCOUNT':<16} {'NAME':<20} {'LOG'}")
     for j in jobs:
         ex = "-" if j.get("exit_code") is None else str(j["exit_code"])
         el = config.fmt_duration(j.get("elapsed_s"))
         lim = config.fmt_duration(j.get("time_limit_s")) if j.get("time_limit_s") else "UNLIM"
         lp = j.get("log_path") or "-"
-        res_col = _c_res(f"{_res_label(j['lanes']):<4}")
+        res_col = _c_res(f"{_res_label(j['lanes']):<5}")
         print(
             f"{j['id']:>6}  {res_col} {j['state']:<10} {ex:>4}  "
             f"{el:>8}  {lim:>8}  {j['agent'][:16]:<16} {j['name'][:20]:<20} {lp}"
@@ -572,7 +573,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     )
     for j in res.get("running") or []:
         el = config.fmt_duration(_live_elapsed(j, float(res["now"])))
-        print(f"  running {j['id']}  {_res_label(j['lanes']):<4} p{j['priority']}  {j['agent']}: {j['name']} ({el})")
+        print(f"  running {j['id']}  {_res_label(j['lanes']):<5} p{j['priority']}  {j['agent']}: {j['name']} ({el})")
     return 0
 
 
@@ -646,6 +647,7 @@ def _add_resource_flags(p: argparse.ArgumentParser) -> None:
         "-G", dest="gpu", action="store_true",
         help="-G [1], --gpus[=1]: GPU job, for anything that touches the GPU or the local model server; one at a time, takes .gpu-lock",
     )
+    p.add_argument("--share", action="store_true", help="with -G: a small job that may run beside another GPU job (one at a time) instead of waiting for it")
     p.add_argument("--gpus", type=int, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--gres", metavar="gpu[:1]", help="same as -G")
     p.add_argument("--exclusive", action="store_true", help="whole machine for a timing/benchmark run: starts when nothing else runs, nothing else starts while it runs")
@@ -670,6 +672,8 @@ WHAT_TO_BOOK = (
     "What to book (exactly one is required):\n"
     "  -G               GPU work: training, eval, anything that touches the GPU or the local\n"
     "                   model server. One GPU job at a time; takes .gpu-lock. Does not block CPU jobs.\n"
+    "  -G --share       a small GPU job (short, little memory, not timed): runs beside a GPU job instead\n"
+    "                   of waiting for it. One at a time; queues as usual while memory is nearly full.\n"
     "  -c [N]           CPU work: tests, builds, CPU batches. Any number run at once; waits only for\n"
     "                   an --exclusive run, or (MachineBusy) while a higher level's job runs and the\n"
     "                   CPUs are full. N is a hint passed as " + config.env_name("CPUS_PER_TASK") + ".\n"

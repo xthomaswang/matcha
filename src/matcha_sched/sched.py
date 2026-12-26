@@ -17,9 +17,17 @@ Job = dict[str, Any]
 RUNNING_STATES = ("RUNNING", "SUSPENDED", "COMPLETING")
 
 
-def conflicts(a: str, b: str) -> bool:
-    """The one conflict rule: two jobs (by stored lanes) conflict iff either is exclusive or both need the GPU."""
-    return a == config.EXCLUSIVE or b == config.EXCLUSIVE or ("gpu" in config.LANES[a] and "gpu" in config.LANES[b])
+def conflicts(a: Job, b: Job) -> bool:
+    """The one conflict rule: two jobs conflict iff either is exclusive or both need the GPU.
+
+    A --share job and an ordinary GPU job may run side by side, unless the ordinary one is the owner's.
+    """
+    if config.EXCLUSIVE in (a["lanes"], b["lanes"]):
+        return True
+    if "gpu" not in config.LANES[a["lanes"]] or "gpu" not in config.LANES[b["lanes"]]:
+        return False
+    ordinary = [j for j in (a, b) if j["lanes"] != config.SHARE]
+    return len(ordinary) != 1 or ordinary[0]["priority"] == config.USER_LEVEL
 
 
 def night_has_work(active: list[Job], ref_dt: dt.datetime) -> bool:
@@ -78,6 +86,7 @@ def dispatch(
     blocked: Callable[[Job], str | None],
     launch: Callable[[Job], bool],
     cpu_full: Callable[[int], bool] = lambda recent: False,
+    memory_tight: Callable[[], bool] = lambda: False,
 ) -> dict[int, str]:
     """Walk pending jobs in priority order and start those that may run; return {job id: reason} for the rest.
 
@@ -87,6 +96,8 @@ def dispatch(
     `launch(job)` starts a job and returns False if it could not (e.g. the GPU lock is held outside matcha).
     A CPU job waits (MachineBusy) while a job of a higher level runs and `cpu_full(recent)` says the CPUs are
     full; `recent` counts jobs started in the last minute, which the load average does not show yet.
+    A --share job waits (MemoryTight) for the GPU to itself while `memory_tight()`: jobs that do not fit in memory
+    together crash or slow each other down.
     """
     reasons: dict[int, str] = {}
     running_like = [j for j in active if j["state"] in RUNNING_STATES]
@@ -96,21 +107,24 @@ def dispatch(
         return [
             r for r in running_like
             if not (r["state"] == "SUSPENDED" and r.get("preempted_by") == candidate["id"])
-            and conflicts(r["lanes"], candidate["lanes"])
+            and conflicts(r, candidate)
         ]
 
-    def _held(candidate: Job) -> bool:
+    def _held(candidate: Job) -> str | None:
+        if candidate["lanes"] == config.SHARE:
+            beside = any("gpu" in config.LANES[r["lanes"]] for r in running_like)
+            return "MemoryTight" if beside and not _blockers(candidate) and memory_tight() else None
         if candidate["lanes"] != "cpu":
-            return False
+            return None
         if not any(r["state"] == "RUNNING" and r["priority"] < candidate["priority"] for r in running_like):
-            return False
+            return None
         recent = sum(1 for r in running_like if r["state"] == "RUNNING" and r.get("started_at") and now - float(r["started_at"]) < 60)
-        return cpu_full(recent)
+        return "MachineBusy" if cpu_full(recent) else None
 
-    # (lanes, reserved start) of pending jobs ahead in line that could not start yet
-    reservations: list[tuple[str, float]] = []
+    # (job, reserved start) of pending jobs ahead in line that could not start yet
+    reservations: list[tuple[Job, float]] = []
     for j in (j for j in active if j["state"] == "PENDING"):
-        why = blocked(j) or ("MachineBusy" if _held(j) else None)
+        why = blocked(j) or _held(j)
         if why:
             reasons[j["id"]] = why
             continue
@@ -118,8 +132,8 @@ def dispatch(
         blockers = _blockers(j)
         dur = max(1, int(j["time_limit_s"] or 3600))
         backfill_blocked = any(
-            conflicts(lanes, j["lanes"]) and now + dur > start
-            for lanes, start in reservations
+            conflicts(ahead, j) and now + dur > start
+            for ahead, start in reservations
         )
 
         if not blockers and not backfill_blocked:
@@ -127,7 +141,7 @@ def dispatch(
                 running_like.append({**j, "state": "RUNNING", "started_at": now})
                 est_end[j["id"]] = now + dur
                 continue
-            reservations.append((j["lanes"], now + 30.0))
+            reservations.append((j, now + 30.0))
             continue
 
         if not blockers and backfill_blocked:
@@ -135,7 +149,7 @@ def dispatch(
             continue
 
         # Blocked by conflicting running job(s): reserve from the time the last of them is expected to end
-        reservations.append((j["lanes"], max(est_end[r["id"]] for r in blockers)))
+        reservations.append((j, max(est_end[r["id"]] for r in blockers)))
         reasons[j["id"]] = "Resources"
     return reasons
 
@@ -152,7 +166,7 @@ def preemptions(active: list[Job], blocked: Callable[[Job], str | None]) -> list
     for w in (j for j in active if j["state"] == "PENDING"):
         if blocked(w):
             continue
-        victims = [r for r in running if conflicts(r["lanes"], w["lanes"])]
+        victims = [r for r in running if conflicts(r, w)]
         if not victims:
             continue
         if w["priority"] == 0:
@@ -190,7 +204,7 @@ def asked(active: list[Job], now: float, jid: int | None, agent: str | None, blo
     for w in active:
         if w["state"] != "PENDING" or blocked(w):
             continue
-        if not conflicts(w["lanes"], mine["lanes"]):
+        if not conflicts(w, mine):
             continue
         if w["priority"] < mine["priority"] and w["priority"] <= config.INTERRUPTS:
             word = "stop-now" if w["priority"] == 0 else "wrap-up"

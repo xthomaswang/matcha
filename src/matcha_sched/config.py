@@ -94,6 +94,7 @@ AGENT_RE = r"[a-z0-9][a-z0-9_.-]{0,39}"
 
 LANES: dict[str, set[str]] = {
     "gpu": {"gpu"},
+    "share": {"gpu"},
     "cpu": {"cpu"},
     "both": {"gpu", "cpu"},
 }
@@ -101,6 +102,7 @@ LANES: dict[str, set[str]] = {
 # Stored `lanes` value of an --exclusive (whole-machine) job. Rows written by the old -gc/--gres both
 # carry the same value and are read as exclusive.
 EXCLUSIVE = "both"
+SHARE = "share"  # -G --share: a small GPU job that may run beside another one
 
 GC_GONE = (
     "is gone: use -G for anything that touches the GPU or the local model server "
@@ -209,8 +211,8 @@ def parse_begin(text: str, ref: dt.datetime | None = None) -> float:
     return parsed.timestamp()
 
 
-def parse_lanes(gpu: bool, cpu: bool, gres: str | None, exclusive: bool = False) -> str:
-    """Resolve -G/--gpus, -c/--cpus-per-task, --exclusive, --gres gpu[:1] into 'gpu' | 'cpu' | EXCLUSIVE."""
+def parse_lanes(gpu: bool, cpu: bool, gres: str | None, exclusive: bool = False, share: bool = False) -> str:
+    """Resolve -G/--gpus [--share], -c/--cpus-per-task, --exclusive, --gres gpu[:1] into 'gpu' | SHARE | 'cpu' | EXCLUSIVE."""
     want_g = bool(gpu)
     want_c = bool(cpu)
     gres_both = False
@@ -229,13 +231,15 @@ def parse_lanes(gpu: bool, cpu: bool, gres: str | None, exclusive: bool = False)
                 gres_both = True
             else:
                 raise ValueError(f"unknown --gres {tok!r}; expected gpu or gpu:1")
+    if share and (exclusive or want_c or gres_both or not want_g):
+        raise ValueError("--share goes with -G: a small GPU job that may run beside another GPU job")
     if exclusive:
         return EXCLUSIVE
     if gres_both or (want_g and want_c):
         what = f"--gres {gres.strip()}" if gres and not (gpu or cpu) else "-gc"
         raise ValueError(f"{what} {GC_GONE}")
     if want_g:
-        return "gpu"
+        return SHARE if share else "gpu"
     if want_c:
         return "cpu"
     raise ValueError("specify what to book: -c (CPU), -G (GPU), or --exclusive")
